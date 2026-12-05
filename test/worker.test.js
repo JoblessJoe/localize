@@ -852,7 +852,7 @@ describe('deep review with lookup tools', () => {
         const msgs = e.body.messages;
         if (/verifier/.test(msgs[0].content)) return '## Findings\n### [HIGH] README.md:1 - merged';
         if (msgs.some((m) => m.role === 'tool')) return '## Findings\n### [LOW] README.md:1 - from a lens';
-        return /lens-a/.test(msgs[0].content) ? call('read_file', { path: 'README.md' }) : call('grep', { pattern: 'chang' });
+        return /lens-a/.test(msgs.at(-1).content) ? call('read_file', { path: 'README.md' }) : call('grep', { pattern: 'chang' });
       },
     });
     try {

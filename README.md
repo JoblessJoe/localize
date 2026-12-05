@@ -213,6 +213,7 @@ A config file with invalid JSON is an error that names the file.
 | `max_tokens` | `8192` | Output limit per answer, sent on both APIs (`num_predict` on Ollama). A cut-off answer is reported, not tested. |
 | `keep_alive` | `""` | Ollama only: how long the model stays loaded, e.g. `"30m"` or `-1` (forever). `""` keeps the server default (5 min). |
 | `concurrency` | `4` | Max in-flight LLM requests per server process. |
+| `review_parallel` | `2` | Lens passes of one `thorough` review run at a time. Low on purpose: servers with a prompt cache read the shared code once and reuse it, and many passes at once evict each other. Raise it only for a server with plenty of slots and no such cache. |
 | `timeout_ms` | `600000` | Per LLM request, counted from slot acquisition. |
 | `test_timeout_ms` | `600000` | Per test / command run. |
 | `max_attempts` | `3` | Delegate rounds (cap 10). |

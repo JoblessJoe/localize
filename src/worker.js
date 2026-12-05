@@ -39,6 +39,7 @@ export const DEFAULTS = Object.freeze({
   max_tokens: 8192,
   keep_alive: '',
   concurrency: 4,
+  review_parallel: 2,
   timeout_ms: 600000,
   test_timeout_ms: 600000,
   max_attempts: 3,
@@ -73,6 +74,7 @@ const KEY_TYPES = {
   max_tokens: 'int',
   keep_alive: 'duration',
   concurrency: 'int',
+  review_parallel: 'int',
   timeout_ms: 'int',
   test_timeout_ms: 'int',
   max_attempts: 'attempts',
@@ -1948,8 +1950,19 @@ const FINDINGS_FORMAT = `## Findings
 Code, callers, data sizes or call frequency you could not see; say what you assumed.
 If there are no findings write "## Findings" then "None found." Never invent findings to look thorough.`;
 
+// Runs fn over items with at most n in flight; results keep the item order.
+async function pool(items, n, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, n), items.length) }, async () => {
+    while (next < items.length) { const i = next++; out[i] = await fn(items[i]); }
+  }));
+  return out;
+}
+
 export function reviewSystem(goal, lenses) {
-  const list = lenses.map((l, i) => `  ${i + 1}. ${l.name}: ${l.look_for}`).join('\n');
+  // lenses === null: the checklist comes at the END of the user message, so every pass shares one long prefix (the code) and the server's prompt cache reads it once.
+  const list = lenses ? lenses.map((l, i) => `  ${i + 1}. ${l.name}: ${l.look_for}`).join('\n') : '  (the checklist for this pass is given at the end of the user message under CHECKLIST)';
   return `You are a senior code reviewer. Follow this protocol exactly, in order. Be precise and skeptical, not polite.
 GOAL OF THIS REVIEW: ${goal}
 Only report things that serve this goal.
@@ -2298,11 +2311,11 @@ export async function review(args = {}, ctx = {}) {
   let ok = false;
   try {
     const note = lookup ? lookupNote(lookup.steps, root, config.allow_dirs) : '';
-    const ask = (sys, group, i) => agentChat({
+    const ask = (sys, group, i, lens) => agentChat({
       config, api, model, tool: 'review', temperature: 0.1, effort,
       messages: [
         { role: 'system', content: sys + note },
-        { role: 'user', content: `# Code to review${groups.length > 1 ? ` (part ${i + 1} of ${groups.length})` : ''}\n${group}${focus}\n\nNow run the protocol, every step in order.` },
+        { role: 'user', content: `# Code to review${groups.length > 1 ? ` (part ${i + 1} of ${groups.length})` : ''}\n${group}${focus}${lens ? `\n\n# CHECKLIST for this pass (one lens)\n  1. ${lens.name}: ${lens.look_for}` : ''}\n\nNow run the protocol, every step in order.` },
       ],
       onLookup: (c) => ctx.progress?.(`${model}: ${c.name} ${JSON.stringify(c.args).slice(0, 80)}`),
     }, lookup);
@@ -2319,13 +2332,14 @@ export async function review(args = {}, ctx = {}) {
       // Deep: one focused pass per lens, in parallel, then one verifier pass over all candidates.
       ctx.progress?.(`${model} is running ${lenses.length} focused passes in parallel (part ${i + 1}/${groups.length})`);
       let finished = 0;
-      const passes = await Promise.all(lenses.map(async (l) => {
-        const res = await ask(reviewSystem(goal, [l]), group, i);
+      // A few passes at a time: passes on a server with a prompt cache reuse the shared prefix, and too many at once evict each other.
+      const passes = await pool(lenses, config.review_parallel, async (l) => {
+        const res = await ask(reviewSystem(goal, null), group, i, l);
         tally(res);
         jobNote(`part ${i + 1}/${groups.length}: ${++finished}/${lenses.length} lens passes done`);
         dlog('review.pass', { lens: l.name, out_tok: res.out_tok, has_findings_section: /## Findings/i.test(res.content || ''), head: (res.content || '').slice(0, 200) });
         return { lens: l.name, text: res.content };
-      }));
+      });
       // A pass that returned nothing did not run: say so instead of reading it as "no findings".
       const empty = passes.filter((x) => !/## Findings/i.test(x.text || '')).map((x) => x.lens);
       if (empty.length) warnings.add(`Warning: ${empty.length} of ${lenses.length} lens passes returned no findings section (empty or cut off) and did NOT run (${empty.join(', ')}). Rerun those lenses with review lenses:[...], or raise answer_tokens/max_tokens if the model ran out while thinking.`);

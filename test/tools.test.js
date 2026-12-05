@@ -90,7 +90,7 @@ describe('review empty passes', () => {
     const root = await makeRepo();
     await write(path.join(root, 'a.js'), 'export const a = 1;\n');
     await sh(root, 'git', 'add', '.');
-    const be = await fakeBackend({ kind: 'openai', models: ['m'], reply: (e) => (/lens: alpha|alpha/.test(e.body.messages[0].content) && !/beta/.test(e.body.messages[0].content) ? ' ' : '## Findings\nNone found.') });
+    const be = await fakeBackend({ kind: 'openai', models: ['m'], reply: (e) => (/CHECKLIST[\s\S]*alpha/.test(e.user) ? ' ' : '## Findings\nNone found.') });
     try {
       const out = await review({ files: ['a.js'], depth: 'thorough', lenses: ['alpha', 'beta'], lookup: false }, await makeCtx(root, env(be)));
       assert.match(out, /1 of 2 lens passes returned no findings section \(empty or cut off\) and did NOT run \(alpha\)/);
@@ -211,6 +211,25 @@ describe('debug log', () => {
       assert.deepEqual(ev.map((e) => e.ev), ['chat.error']);
       assert.match(ev[0].message, /HTTP 500/);
       assert.match(await runJob('status', () => status()), /Recent errors[\s\S]*chat\.error ask_repo|Recent errors[\s\S]*chat\.error/);
+    } finally { await be.close(); }
+  });
+});
+
+describe('shared prefix', () => {
+  test('lens passes share system prompt and code; only the tail differs; passes run review_parallel at a time', async () => {
+    const { review } = await import('../src/worker.js');
+    const root = await makeRepo();
+    await write(path.join(root, 'a.js'), 'export const a = 1;\n');
+    await sh(root, 'git', 'add', '.');
+    const be = await fakeBackend({ kind: 'openai', models: ['m'], delay: 150, reply: () => '## Findings\nNone found.' });
+    try {
+      await review({ files: ['a.js'], depth: 'thorough', lenses: ['one', 'two', 'three', 'four'], lookup: false }, await makeCtx(root, env(be, { LLW_REVIEW_PARALLEL: '2' })));
+      const [a, b] = be.requests;
+      assert.equal(a.body.messages[0].content, b.body.messages[0].content);
+      const cut = (u) => u.slice(0, u.indexOf('# CHECKLIST'));
+      assert.equal(cut(a.user), cut(b.user));
+      assert.notEqual(a.user, b.user);
+      assert.equal(be.maxInFlight, 2);
     } finally { await be.close(); }
   });
 });

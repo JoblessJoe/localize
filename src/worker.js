@@ -572,7 +572,6 @@ const activeRuns = new Map();
 const recentRuns = [];
 let runSeq = 0;
 const TAIL = 800;
-const STUCK_AFTER_MS = 60000;
 
 // One streamed line (SSE "data: {...}" or NDJSON) -> {content, thinking, stop, inTok, outTok, seen}.
 function deltaOf(obj, ollama) {
@@ -1823,12 +1822,9 @@ export async function models(args = {}, ctx = {}) {
 export async function status() {
   const now = Date.now();
   const show = (r) => {
-    const quiet = r.lastTokenAt ? now - r.lastTokenAt : now - r.started;
-    const verdict = r.state === 'done' || r.state === 'failed' ? r.state
-      : quiet > STUCK_AFTER_MS ? `POSSIBLY STUCK: no output for ${seconds(quiet)}s${r.tokens ? '' : ' (still loading or prompt-processing, or the backend hung)'}`
-      : 'working';
+    const silent = r.state === 'done' || r.state === 'failed' ? '' : ` · last token ${r.lastTokenAt ? `${seconds(now - r.lastTokenAt)}s ago` : 'none yet'}`;
     return [
-      `#${r.id} ${r.tool} · ${r.model} @ ${r.base_url} · ${r.state} · ${seconds((r.ended || now) - r.started)}s elapsed · ${r.tokens} tokens streamed · ${verdict}`,
+      `#${r.id} ${r.tool} · ${r.model} @ ${r.base_url} · ${r.state} · ${seconds((r.ended || now) - r.started)}s elapsed · ${r.tokens} tokens streamed${silent}`,
       r.thinking ? `  thinking (tail): ${r.thinking.replace(/\s+/g, ' ').slice(-400)}` : '',
       r.answer ? `  answer (tail): ${r.answer.replace(/\s+/g, ' ').slice(-300)}` : '',
     ].filter(Boolean).join('\n');
@@ -1837,7 +1833,6 @@ export async function status() {
   const lines = [active.length ? `${active.length} running (${waiters.length} queued for a slot):` : 'Nothing running.'];
   lines.push(...active.map(show));
   if (recentRuns.length) lines.push('', 'Recently finished:', ...recentRuns.map(show));
-  lines.push('', 'Tip: tokens still rising = working. No new tokens for 60 s+ = thinking very long, still loading, or stuck; wait once more, then cancel and retry with a smaller input or another model.');
   return lines.join('\n');
 }
 

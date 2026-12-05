@@ -103,7 +103,7 @@ const TOOLS = [
   {
     name: 'status',
     description: 'What the local model calls are doing right now: per running call the model, elapsed time, tokens streamed, the tail of its thinking and answer, '
-      + 'and whether it looks stuck. Call it in parallel with a long review/research/delegate, or from another agent, to tell working from hung.',
+      + 'and how long since the last token. Call it in parallel with a long review/research/delegate, or from another agent, and judge yourself whether it is working.',
     inputSchema: { type: 'object', properties: {} },
   },
   {

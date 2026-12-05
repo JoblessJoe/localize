@@ -1551,21 +1551,22 @@ async function cleanupWorktrees(root) {
   }
 }
 
-async function createWorktree(root, linkDirs) {
+// opts.ref: commit to check out (default HEAD). opts.clean: only that commit, none of the uncommitted changes.
+async function createWorktree(root, linkDirs, opts = {}) {
   // Real path: on macOS the tmpdir is a symlink, and git reports real paths.
   const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), WORKTREE_PREFIX)));
   activeWorktrees.add(dir);
   try {
     await withRepoLock(root, async () => {
       await cleanupWorktrees(root);
-      await git(['worktree', 'add', '--detach', dir, 'HEAD'], root);
+      await git(['worktree', 'add', '--detach', dir, opts.ref || 'HEAD'], root);
     });
   } catch (err) {
     activeWorktrees.delete(dir);
     await fs.rm(dir, { recursive: true, force: true });
     throw err;
   }
-  const wt = { dir, links: [], skippedLarge: 0 };
+  const wt = { dir, links: [], skippedLarge: 0, clean: !!opts.clean };
   try {
     await populateWorktree(root, wt, linkDirs);
   } catch (err) {
@@ -1586,6 +1587,7 @@ async function populateWorktree(root, wt, linkDirs) {
     await fs.symlink(src, dst, linkType());
     links.push(toPosix(path.relative(root, src)));
   }
+  if (wt.clean) return;
   const underLink = (rel) => links.some((l) => rel === l || rel.startsWith(l + '/'));
 
   // Mirror the uncommitted state: Claude's new test is usually not committed.
@@ -1904,6 +1906,7 @@ const FINDINGS_FORMAT = `## Findings
 - Fix: one concrete change
 - Verify: a test or measurement that would prove it (for speed: a benchmark or timing command)
 - Status: CONFIRMED|PLAUSIBLE
+- Confidence: 0-100 (95+ you traced it end to end or a check output shows it; 80 you traced it in the code shown; 50 it depends on code, data or library behaviour you could not see; under 30 a guess)
 
 (HIGH = wrong result, crash, data loss, security hole, or >10x cost on a hot path. MEDIUM = edge-case bug or 2-10x on a hot path. LOW = maintainability that can cause bugs. HIGH first.)
 ## Not checked
@@ -1919,7 +1922,7 @@ Only report things that serve this goal.
 STEP 1 - TRIAGE: for each changed file or function, write one line: what it does and whether it matters for the goal (for speed goals: how often it runs and the size n it works on; for bug goals: what could break). Skip what does not matter.
 STEP 2 - INSPECT: check every lens below against every function that matters. Do not skip lenses.
 ${list}
-STEP 3 - FINDINGS: a finding is valid only if it has ALL of: file and line; the exact code quoted; evidence (a concrete input or state -> wrong result for bugs; the cost now, the n where it hurts, and the cost after the fix for efficiency); one concrete fix; why existing code does not already prevent it. No evidence = not a finding. Drop trivia: style nits, and optimizations under 2x gain.
+STEP 3 - FINDINGS: a finding is valid only if it has ALL of: file and line; the exact code quoted; evidence (a concrete input or state -> wrong result for bugs; the cost now, the n where it hurts, and the cost after the fix for efficiency); one concrete fix; why existing code does not already prevent it. No evidence = not a finding. A claim about how an OUTSIDE library, tool or API behaves is never CONFIRMED and gets confidence 50 or less, unless its source or docs are in the material or you read them with a lookup tool: do not rely on what you remember. Drop trivia: style nits, and optimizations under 2x gain.
 STEP 4 - REFUTE: for each finding try to prove it wrong: is it already handled elsewhere in the code shown, is n really small, does the fix change behaviour (ordering, errors, side effects)? Delete refuted findings. Mark the rest CONFIRMED (you traced it) or PLAUSIBLE (depends on code or data you cannot see).
 STEP 5 - OUTPUT, in exactly this format and nothing else:
 
@@ -1937,6 +1940,63 @@ export function parseLenses(text) {
     .slice(0, 10)
     .map((l) => ({ name: l.name.trim().slice(0, 40), look_for: l.look_for.trim().slice(0, 300) }));
   return lenses.length >= 2 ? lenses : null;
+}
+
+// Findings are "### [SEV] path:line - title" blocks between "## Findings" and "## Not checked".
+export function parseFindings(text) {
+  const t = String(text);
+  const cut = t.search(/^## Not checked/m);
+  const body = cut < 0 ? t : t.slice(0, cut);
+  const tail = cut < 0 ? '' : t.slice(cut);
+  const pieces = body.split(/^(?=### \[)/m);
+  const head = pieces[0].startsWith('### [') ? '' : pieces.shift();
+  const blocks = pieces.map((raw) => {
+    const m = raw.match(/^### \[(HIGH|MEDIUM|LOW)\]\s*(.*)/i);
+    const c = raw.match(/^- Confidence:\s*(\d+)/m);
+    return { raw, sev: m ? m[1].toUpperCase() : '', title: m ? m[2].trim() : raw.split('\n')[0], conf: c ? Math.min(100, Number(c[1])) : null };
+  });
+  return { head, blocks, tail };
+}
+
+export function joinFindings({ head, blocks, tail }) {
+  const body = blocks.map((b) => b.raw.replace(/\s+$/, '')).join('\n\n');
+  return blocks.length ? `${head}${body}\n\n${tail}`.trim() : `${head.trim() || '## Findings'}\nNone found.${tail ? `\n\n${tail}` : ''}`;
+}
+
+// Drops findings below min confidence (a finding without a score is kept). Returns the hidden titles.
+export function filterFindings(text, min) {
+  const f = parseFindings(text);
+  if (!f.blocks.length || !min) return { text, hidden: [] };
+  const hidden = f.blocks.filter((b) => b.conf !== null && b.conf < min).map((b) => `${b.title} (${b.conf})`);
+  if (!hidden.length) return { text, hidden };
+  return { text: joinFindings({ ...f, blocks: f.blocks.filter((b) => b.conf === null || b.conf >= min) }), hidden };
+}
+
+// Grep the other uses of what the diff adds: callers are the context a diff alone never shows.
+export async function callerContext(root, diff) {
+  const names = new Set();
+  for (const l of diff.split('\n')) {
+    const m = l.match(/^\+\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\*?\s+|class\s+|def\s+|func\s+|fn\s+|const\s+|let\s+)([A-Za-z_$][\w$]{3,})/);
+    if (m) names.add(m[1]);
+  }
+  const out = [];
+  for (const name of [...names].slice(0, 8)) {
+    const r = await run('git', ['grep', '-n', '-w', '-I', '-F', '-e', name, '--', ':!*.lock', ':!*lock.json'], { cwd: root, timeout: 15000 });
+    const hits = r.stdout.split('\n').filter(Boolean).slice(0, 6);
+    if (hits.length) out.push(`${name}:\n${hits.map((h) => `  ${h.slice(0, 200)}`).join('\n')}`);
+  }
+  return out.join('\n');
+}
+
+// Runs the project's own checks (tests, lint) so the reviewer starts from facts, not guesses.
+async function runChecks(root, config, commands) {
+  const out = [];
+  for (const cmd of commands) {
+    const r = await runShell(cmd, { cwd: root, timeout: config.test_timeout_ms });
+    const ok = r.code === 0 && !r.timedOut;
+    out.push(`$ ${cmd} -> ${r.timedOut ? 'timed out' : ok ? 'passed' : `FAILED (exit ${r.code})`}${ok ? '' : `\n${extractFailures(r.output)}`}`);
+  }
+  return out.join('\n');
 }
 
 async function planLenses({ config, api, model, goal, sample }) {
@@ -2026,6 +2086,46 @@ export async function agentChat(opts, lookup) {
   }
 }
 
+const PROVE_SYSTEM = `You write ONE minimal automated test that PROVES a reported bug. The test must FAIL if the bug is real and PASS if the code is correct.
+Rules: import and call the real code (path given; the test file sits in the repository root, so import with "./path"); no mocks of the code under test; assert the exact value the correct code must produce; no network; keep it short. Use the framework the test command implies.
+Output ONLY the complete test file as one code block.`;
+const BROKEN_REPRO = /SyntaxError|Cannot find module|ERR_MODULE_NOT_FOUND|ModuleNotFoundError|ImportError|ERR_REQUIRE_ESM/;
+
+// Runs one repro per finding: fails on the changed tree = reproduced; also fails on the base = pre-existing.
+// Returns a line to append to the finding. ponytail: the repro runs with the caller's own test command in a throwaway worktree, like delegate; no sandbox beyond that.
+async function proveFinding({ config, api, model, root, block, command, ext, n, wtNew, wtBase }) {
+  const pathMatch = block.title.match(/^([^\s:]+\.\w+)/);
+  let source = '';
+  if (pathMatch) { try { source = await fs.readFile(jail(root, pathMatch[1]), 'utf8'); } catch { /* new or unreadable file */ } }
+  const rel = `localize-repro-${n}.${ext}`;
+  let failure = ''; let code = '';
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const res = await chat({
+      config, api, model, tool: 'review-prove', temperature: 0.2,
+      messages: [
+        { role: 'system', content: PROVE_SYSTEM },
+        { role: 'user', content: `# Finding\n${block.raw}\n\n# Test file to write: ${rel}\n# Test command: ${command.replaceAll('{file}', rel)}\n${source ? `\n# Source of ${pathMatch[1]}\n${cutMiddle(source, 12000).text}\n` : ''}${failure ? `\n# Your previous test file\n${code}\n\n# It could not run:\n${failure}\nFix the test file.\n` : ''}\nWrite the test file now.` },
+      ],
+    });
+    if (res.truncated) { failure = 'Output cut off; write a shorter test.'; continue; }
+    code = extractCode(res.content);
+    await fs.writeFile(path.join(wtNew.dir, rel), code);
+    const r = await runShell(command.replaceAll('{file}', rel), { cwd: wtNew.dir, timeout: config.test_timeout_ms });
+    const out = extractFailures(r.output);
+    if (r.code === 0 && !r.timedOut) return '- Proof: NOT REPRODUCED (a test written for this claim passed; the claim may still be real, the test may be wrong)';
+    if (r.timedOut) return `- Proof: INCONCLUSIVE (the repro timed out after ${config.test_timeout_ms} ms)`;
+    if (BROKEN_REPRO.test(r.output)) { failure = capText(out, 600); continue; }
+    let where = 'fails on the current code';
+    if (wtBase) {
+      await fs.writeFile(path.join(wtBase.dir, rel), code);
+      const b = await runShell(command.replaceAll('{file}', rel), { cwd: wtBase.dir, timeout: config.test_timeout_ms });
+      where = b.code === 0 && !b.timedOut ? 'fails on the current code, passes on the base: caused by this change' : 'fails on the base too: PRE-EXISTING, not caused by this change';
+    }
+    return `- Proof: REPRODUCED (${where})\n  \`\`\`\n  ${capText(out, 500).replace(/\n/g, '\n  ')}\n  \`\`\``;
+  }
+  return `- Proof: REPRO BROKEN (no runnable test after 3 tries: ${capText(failure, 200).replace(/\s+/g, ' ')})`;
+}
+
 const VERIFY_SYSTEM = (goal) => `You are the verifier of a code review. Goal of the review: ${goal}
 Below are the code and CANDIDATE findings from several reviewers, each reviewer covering one lens. Reviewers over-claim. Follow this protocol exactly:
 STEP 1 - LOCATE: for each candidate, find the quoted code. If it does not exist as quoted, drop the candidate.
@@ -2065,6 +2165,10 @@ export async function review(args = {}, ctx = {}) {
   if (args.goal !== undefined && (typeof args.goal !== 'string' || !args.goal.trim())) throw new Error('"goal" must be a non-empty string');
   if (args.lenses !== undefined && !Array.isArray(args.lenses)) throw new Error('"lenses" must be an array of strings or {name, look_for} objects');
   if (args.base !== undefined && (typeof args.base !== 'string' || !args.base || args.base.startsWith('-'))) throw new Error('"base" must be a git ref like "main" or "HEAD~3"');
+  if (args.min_confidence !== undefined && !(Number.isInteger(args.min_confidence) && args.min_confidence >= 0 && args.min_confidence <= 100)) throw new Error('"min_confidence" must be an integer 0-100');
+  if (args.checks !== undefined && !(Array.isArray(args.checks) && args.checks.every((c) => typeof c === 'string' && c.trim()))) throw new Error('"checks" must be an array of shell commands, e.g. ["npm test"]');
+  if (args.prove_command !== undefined && !(typeof args.prove_command === 'string' && args.prove_command.includes('{file}'))) throw new Error('"prove_command" must contain {file}, e.g. "node --test {file}"');
+  const minConf = args.min_confidence ?? 70;
   const goal = args.goal?.trim() || DEFAULT_GOAL;
   const wanted = DEPTH_ALIAS[args.depth] || args.depth || 'auto';
   if (wanted !== 'auto' && !DEPTHS[wanted]) throw new Error('"depth" must be "auto", "quick", "standard", "thorough" or "exhaustive"');
@@ -2075,6 +2179,7 @@ export async function review(args = {}, ctx = {}) {
 
   // Material: the diff (with 20 lines of context) or whole files.
   const units = [];
+  let callers = '';
   if (files.length) {
     for (const rel of files) {
       const abs = await resolveReadable(root, rel, config);
@@ -2087,6 +2192,7 @@ export async function review(args = {}, ctx = {}) {
     const diff = await git(['diff', '-U20', args.base || 'HEAD'], root);
     if (!diff.trim()) throw new Error(`No changes to review (git diff ${args.base || 'HEAD'} is empty). Pass "base" (e.g. "main") to review a branch, or "files".`);
     units.push(...splitDiff(diff));
+    callers = await callerContext(root, diff);
   }
 
   const { api, model } = await pickBackend(config, 'review', args.model);
@@ -2094,6 +2200,11 @@ export async function review(args = {}, ctx = {}) {
     const info = (await modelInfo(config, config.base_url)).find((m) => m.id === model);
     if (info?.context && config.num_ctx === DEFAULTS.num_ctx) config.num_ctx = info.context;
   } catch { /* context unknown: keep num_ctx */ }
+
+  // Facts the reviewer starts from: the project's own check output, and where the changed names are used.
+  let extra = '';
+  if (args.checks?.length) { ctx.progress?.('running the project checks'); extra += `\n\n# Facts: output of the project's own checks (a failure here is real, explain or build on it, do not contradict it)\n${await runChecks(root, config, args.checks)}`; }
+  if (callers) extra += `\n\n# Other uses of the names this change adds (grep -w, first hits): check each caller still works with the change\n${callers}`;
 
   const material = units.join('\n');
   const lines = files.length ? material.split('\n').length : material.split('\n').filter((l) => /^[+-](?![+-]{2})/.test(l)).length;
@@ -2118,7 +2229,7 @@ export async function review(args = {}, ctx = {}) {
   const lookup = (args.lookup ?? level.lookup) ? { root, config, steps: level.steps || 8 } : null;
 
   // Group units so each group fits the model's context (minus the protocol).
-  const budget = inputCharBudget(config, units.join('\n')) - system.length;
+  const budget = inputCharBudget(config, units.join('\n')) - system.length - extra.length;
   const groups = [];
   let cur = '';
   for (const u of units) {
@@ -2129,11 +2240,13 @@ export async function review(args = {}, ctx = {}) {
   }
   if (cur) groups.push(cur);
 
-  const focus = args.focus ? `\n\nExtra focus from the requester: ${args.focus}` : '';
+  const focus = (args.focus ? `\n\nExtra focus from the requester: ${args.focus}` : '') + extra;
   const parts = [];
   let inTok = 0;
   let outTok = 0;
   const warnings = new Set();
+  const hidden = [];
+  let proven = 0;
   let ok = false;
   try {
     const note = lookup ? lookupNote(lookup.steps, root, config.allow_dirs) : '';
@@ -2207,14 +2320,46 @@ export async function review(args = {}, ctx = {}) {
       }
       parts.push(label + verified);
     }
+    // Confidence filter: low-confidence findings are listed by title only, so recall is not lost silently.
+    for (let i = 0; i < parts.length; i++) {
+      const f = filterFindings(parts[i], minConf);
+      parts[i] = f.text;
+      hidden.push(...f.hidden);
+    }
+    // Proof: write and run a repro for the top findings.
+    if (args.prove_command) {
+      const ext = args.prove_ext || 'mjs';
+      const targets = [];
+      for (const [pi, part] of parts.entries()) {
+        const f = parseFindings(part);
+        f.blocks.forEach((b, bi) => { if (b.sev === 'HIGH' || b.sev === 'MEDIUM') targets.push({ pi, bi, f, b }); });
+      }
+      const chosen = targets.slice(0, 5);
+      if (chosen.length) {
+        ctx.progress?.(`${model} is writing repro tests for ${chosen.length} findings`);
+        let wtNew; let wtBase;
+        try {
+          wtNew = await createWorktree(root, config.link_dirs);
+          if (!files.length) wtBase = await createWorktree(root, config.link_dirs, { clean: true, ref: args.base || 'HEAD' });
+          const proofs = await Promise.all(chosen.map((t, n) => proveFinding({ config, api, model, root, block: t.b, command: args.prove_command, ext, n, wtNew, wtBase })
+            .catch((err) => `- Proof: INCONCLUSIVE (${err.message.slice(0, 150)})`)));
+          chosen.forEach((t, n) => { t.b.raw = `${t.b.raw.replace(/\s+$/, '')}\n${proofs[n]}\n`; });
+          for (const pi of new Set(chosen.map((t) => t.pi))) parts[pi] = joinFindings(chosen.find((t) => t.pi === pi).f);
+          proven = chosen.length;
+        } finally {
+          for (const wt of [wtNew, wtBase]) if (wt) await removeWorktree(root, wt).catch(() => {});
+        }
+      }
+    }
     ok = true;
   } finally {
     await logRun(config, { tool: 'review', model, api, ok, attempts: 1, in_tok: inTok, out_tok: outTok, ms: Date.now() - started });
   }
   return [...parts, ...warnings,
-    `Goal: ${goal}\nLenses (${planned}): ${lenses.map((l) => l.name).join(', ')}\nDepth: ${picked.name} (${picked.why})${lookup ? ' · lookup tools on' : ''}`,
+    hidden.length ? `Hidden (confidence under ${minConf}): ${hidden.join('; ')}. Pass min_confidence:0 to show them.` : '',
+    `Goal: ${goal}\nLenses (${planned}): ${lenses.map((l) => l.name).join(', ')}\nDepth: ${picked.name} (${picked.why})${lookup ? ' · lookup tools on' : ''}${args.checks?.length ? ` · ${args.checks.length} checks run` : ''}${proven ? ` · ${proven} repro tests` : ''}`,
     `— ${model} · ${seconds(Date.now() - started)}s · ${groups.length} part${groups.length === 1 ? '' : 's'} · ${inTok} input tokens read locally. `
-    + 'Local-model findings are leads: confirm each HIGH finding in the code; for speed claims, measure before and after.'].join('\n\n');
+    + 'Local-model findings are leads: confirm each HIGH finding in the code; for speed claims, measure before and after.'].filter(Boolean).join('\n\n');
 }
 
 // ---------------------------------------------------------------------------

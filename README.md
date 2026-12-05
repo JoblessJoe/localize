@@ -285,6 +285,20 @@ nav, footer and scripts dropped, then the pages share the `num_ctx` budget. Sear
 </details>
 
 <details>
+<summary><code>review</code>: protocol-driven review with proof</summary>
+
+| Arg | |
+|---|---|
+| `base`, `files`, `goal`, `lenses`, `depth`, `lookup`, `focus`, `model`, `effort` | See the tool description. |
+| `checks` | Shell commands run first (`["npm test", "npm run lint"]`); failures are given to the reviewer as facts. |
+| `min_confidence` | Findings scored lower are hidden, listed by title (default 70, `0` shows all). |
+| `prove_command` | e.g. `node --test {file}`. For the top 5 HIGH/MEDIUM findings the model writes a repro test, run in throwaway worktrees: **REPRODUCED** (fails now; passes on the base = caused by this change, fails on the base too = **PRE-EXISTING**) or **NOT REPRODUCED**. Runs model-written test code, as `delegate` does. |
+| `prove_ext` | Extension of repro files (default `mjs`). |
+
+Diff reviews also get a grep of where the added names are used elsewhere. Claims about outside libraries are capped at confidence 50.
+</details>
+
+<details>
 <summary><code>ask_repo</code>: ask a question about the code, answered with file:line citations</summary>
 
 | Arg | |

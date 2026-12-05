@@ -96,3 +96,84 @@ describe('review empty passes', () => {
     } finally { await be.close(); }
   });
 });
+
+describe('review value: confidence, facts, callers, proof', () => {
+  const FINDING = (conf, title = 'src/add.js:1 - wrong operator') => `## Findings\n### [HIGH] ${title}\n- Lens: logic\n- Code: \`a - b\`\n- Evidence: add(2,3) gives -1\n- Fix: use +\n- Status: CONFIRMED\n- Confidence: ${conf}\n\n## Not checked\nnothing`;
+  const REPRO = '```js\nimport assert from "node:assert/strict";\nimport { add } from "./src/add.js";\nassert.equal(add(2, 3), 5);\n```';
+
+  test('parse, filter and join findings', async () => {
+    const { parseFindings, filterFindings } = await import('../src/worker.js');
+    const text = `${FINDING(90)}`.replace('## Not checked', '### [LOW] b.js:2 - nit\n- Confidence: 30\n\n## Not checked');
+    const f = parseFindings(text);
+    assert.deepEqual(f.blocks.map((b) => [b.sev, b.conf]), [['HIGH', 90], ['LOW', 30]]);
+    const r = filterFindings(text, 70);
+    assert.deepEqual(r.hidden, ['b.js:2 - nit (30)']);
+    assert.doesNotMatch(r.text, /nit/);
+    assert.match(r.text, /## Not checked/);
+    assert.match(filterFindings(FINDING(10), 70).text, /None found/);
+    assert.equal(filterFindings(FINDING(10), 0).hidden.length, 0);
+    assert.equal(filterFindings('## Findings\nNone found.', 70).text, '## Findings\nNone found.');
+  });
+
+  test('low-confidence findings are hidden by title; facts and callers reach the model', async () => {
+    const { review } = await import('../src/worker.js');
+    const root = await makeRepo();
+    await write(path.join(root, 'src/use.js'), 'import { compute } from "./lib.js";\ncompute();\n');
+    await sh(root, 'git', 'add', '.'); await sh(root, 'git', 'commit', '-q', '-m', 'use');
+    await write(path.join(root, 'src/lib.js'), 'export function compute() {\n  return 1;\n}\n');
+    await sh(root, 'git', 'add', '-N', '.');
+    const be = await fakeBackend({ kind: 'openai', models: ['m'], reply: () => FINDING(40) });
+    try {
+      const out = await review({ depth: 'standard', lenses: ['logic'], checks: [nodeCmd('console.log(1);process.exit(3)')] }, await makeCtx(root, env(be)));
+      const prompt = be.requests[0].user;
+      assert.match(prompt, /FAILED \(exit 3\)/);
+      assert.match(prompt, /compute:\n[^\n]*\n\s+src\/use\.js:1:/);
+      assert.match(out, /Hidden \(confidence under 70\): src\/add\.js:1 - wrong operator \(40\)/);
+      assert.match(out, /1 checks run/);
+      assert.doesNotMatch(out, /### \[HIGH\]/);
+      await review({ depth: 'standard', lenses: ['logic'], min_confidence: 0 }, await makeCtx(root, env(be))).then((o) => assert.match(o, /### \[HIGH\]/));
+      await assert.rejects(review({ min_confidence: 101 }, await makeCtx(root, env(be))), /min_confidence/);
+      await assert.rejects(review({ prove_command: 'node x' }, await makeCtx(root, env(be))), /\{file\}/);
+    } finally { await be.close(); }
+  });
+
+  for (const [name, baseSrc, expect] of [
+    ['caused by the change', 'export const add = (a, b) => a + b;\n', /REPRODUCED \(fails on the current code, passes on the base: caused by this change\)/],
+    ['pre-existing', 'export const add = (a, b) => a - b;\n', /PRE-EXISTING/],
+  ]) {
+    test(`prove: ${name}`, async () => {
+      const { review } = await import('../src/worker.js');
+      const root = await makeRepo();
+      await write(path.join(root, 'src/add.js'), baseSrc);
+      await sh(root, 'git', 'add', '.'); await sh(root, 'git', 'commit', '-q', '-m', 'add');
+      await write(path.join(root, 'src/add.js'), 'export const add = (a, b) => a - b;\n// changed\n');
+      const be = await fakeBackend({ kind: 'openai', models: ['m'], reply: (e) => (/PROVES a reported bug/.test(e.body.messages[0].content) ? REPRO : FINDING(90)) });
+      try {
+        const out = await review({ depth: 'standard', lenses: ['logic'], prove_command: 'node {file}' }, await makeCtx(root, env(be)));
+        assert.match(out, expect);
+        assert.match(out, /1 repro tests/);
+        assert.match(out, /AssertionError/);
+        assert.match(be.requests.at(-1).user, /import with|Source of src\/add\.js/);
+      } finally { await be.close(); }
+    });
+  }
+
+  test('prove: a passing repro is NOT REPRODUCED; a broken one is retried then reported', async () => {
+    const { review } = await import('../src/worker.js');
+    const root = await makeRepo();
+    await write(path.join(root, 'src/add.js'), 'export const add = (a, b) => a + b;\n');
+    await sh(root, 'git', 'add', '.'); await sh(root, 'git', 'commit', '-q', '-m', 'add');
+    await write(path.join(root, 'src/add.js'), 'export const add = (a, b) => a + b;\n// changed\n');
+    const mk = (repro) => fakeBackend({ kind: 'openai', models: ['m'], reply: (e) => (/PROVES a reported bug/.test(e.body.messages[0].content) ? repro : FINDING(90)) });
+    let be = await mk('```js\nimport { add } from "./src/add.js";\nif (add(2, 3) !== 5) throw new Error("x");\n```');
+    try {
+      assert.match(await review({ depth: 'standard', lenses: ['logic'], prove_command: 'node {file}' }, await makeCtx(root, env(be))), /NOT REPRODUCED/);
+    } finally { await be.close(); }
+    be = await mk('```js\nimport { nope } from "./src/missing.js";\n```');
+    try {
+      const out = await review({ depth: 'standard', lenses: ['logic'], prove_command: 'node {file}' }, await makeCtx(root, env(be)));
+      assert.match(out, /REPRO BROKEN/);
+      assert.equal(be.requests.filter((r) => /PROVES/.test(r.body.messages[0].content)).length, 3);
+    } finally { await be.close(); }
+  });
+});

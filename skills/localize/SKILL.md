@@ -61,6 +61,12 @@ reachable and which models it serves.
 - `review` runs a fixed protocol (scope, checklist per hunk, evidence-backed findings, self-refutation).
   Default input is your uncommitted diff; `base:"main"` for a branch. Treat findings as leads: confirm each
   HIGH one in the code. Pass `effort` ("high"/"xhigh") on models that support it.
+- **Make reviews worth reading.** Pass `checks:["npm test","npm run lint"]` (the project's own commands): failures go to
+  the reviewer as facts. For code you can test, pass `prove_command:"node --test {file}"` (or `pytest {file}`):
+  the model writes a repro for each top HIGH/MEDIUM finding and runs it; each is marked REPRODUCED (and
+  PRE-EXISTING if the base fails too) or NOT REPRODUCED. Trust REPRODUCED first; NOT REPRODUCED means the claim
+  or the test is wrong. Findings under `min_confidence` (default 70) are listed by title only. Claims about
+  outside libraries are capped at confidence 50: verify those in the docs (`research`) before acting.
 - **Which `review` depth** (`depth`, default `auto`; the result prints what was chosen and why):
 
   | depth | what runs | use when |

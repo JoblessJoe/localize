@@ -25,6 +25,11 @@ export const DEFAULTS = Object.freeze({
   offload_model: '',
   delegate_model: '',
   research_model: '',
+  review_model: '',
+  answer_tokens: 8192,
+  allow_dirs: [],
+  endpoints: [],
+  model_notes: {},
   search_url: '',
   research_sources: 3,
   page_timeout_ms: 30000,
@@ -52,6 +57,11 @@ const KEY_TYPES = {
   offload_model: 'string',
   delegate_model: 'string',
   research_model: 'string',
+  review_model: 'string',
+  answer_tokens: 'int',
+  allow_dirs: 'string[]',
+  endpoints: 'string[]',
+  model_notes: 'notes',
   search_url: 'string',
   research_sources: 'int',
   page_timeout_ms: 'int',
@@ -104,6 +114,11 @@ export function validateValue(key, value) {
       return Number.isInteger(value) || value === '' || (typeof value === 'string' && GO_DURATION.test(value))
         ? null
         : `${key} must be an integer number of seconds, a duration like "30m", or ""`;
+    case 'notes':
+      return value && typeof value === 'object' && !Array.isArray(value)
+        && Object.values(value).every((v) => typeof v === 'string')
+        ? null
+        : `${key} must be an object of {"model-id": "when to use it"} strings`;
     case 'headers':
       return value && typeof value === 'object' && !Array.isArray(value)
         && Object.entries(value).every(([k, v]) => HEADER_NAME.test(k) && typeof v === 'string')
@@ -134,6 +149,7 @@ function parseEnvValue(key, raw) {
     case 'duration':
       return /^-?\d+$/.test(t) ? Number(t) : t;
     case 'headers':
+    case 'notes':
       if (t === '') return {};
       try { return JSON.parse(t); } catch { return raw; }
     case 'string[]':
@@ -207,7 +223,7 @@ export async function loadConfig(ctx = {}) {
   const root = (await gitRoot(cwd)) || cwd;
   const files = { user: userConfigPath(env), project: projectConfigPath(root) };
 
-  const config = { ...DEFAULTS, link_dirs: [...DEFAULTS.link_dirs], auto_use: [...DEFAULTS.auto_use], headers: {} };
+  const config = { ...DEFAULTS, link_dirs: [...DEFAULTS.link_dirs], auto_use: [...DEFAULTS.auto_use], endpoints: [], allow_dirs: [], headers: {}, model_notes: {} };
   const sources = Object.fromEntries(CONFIG_KEYS.map((k) => [k, 'default']));
   const warnings = [];
 
@@ -248,6 +264,8 @@ export async function loadConfig(ctx = {}) {
   }
 
   config.base_url = normalizeBaseUrl(config.base_url);
+  config.endpoints = config.endpoints.map(normalizeBaseUrl);
+  config.allow_dirs = config.allow_dirs.map((d) => expandHome(d, env));
   config.search_url = config.search_url.replace(/\/+$/, '');
   config.log_path = config.log_path ? expandHome(config.log_path, env) : '';
   return { config, sources, files, warnings, root };
@@ -503,6 +521,23 @@ export async function resolveModel(config, api, tool, override) {
     + `${models.join(', ')}. Call configure with {set:{model:"<name>"}} (or offload_model / delegate_model) to pick one.`);
 }
 
+// Picks the model for a tool and points config.base_url at the endpoint serving it
+// (base_url first, then config.endpoints). Mutates config; returns {api, model}.
+export async function pickBackend(config, tool, override) {
+  const explicit = override || config[`${tool}_model`] || config.model;
+  if (explicit && config.endpoints.length) {
+    for (const url of [config.base_url, ...config.endpoints]) {
+      const probe = { ...config, base_url: url };
+      try {
+        const api = await detectApi(probe);
+        if ((await listModels(probe, api)).includes(explicit)) { config.base_url = url; return { api, model: explicit }; }
+      } catch { /* endpoint down: try the next */ }
+    }
+  }
+  const api = await detectApi(config);
+  return { api, model: await resolveModel(config, api, tool, override) };
+}
+
 // Per-process limit on in-flight LLM requests. Read from config on each
 // acquire so a changed value applies immediately.
 let inFlight = 0;
@@ -532,60 +567,142 @@ export function chat(opts) {
   return redacting(opts.config, () => chatRaw(opts));
 }
 
-async function chatRaw({ config, api, model, messages, temperature }) {
+// Live registry of model requests, read by the status tool.
+const activeRuns = new Map();
+const recentRuns = [];
+let runSeq = 0;
+const TAIL = 800;
+const STUCK_AFTER_MS = 60000;
+
+// One streamed line (SSE "data: {...}" or NDJSON) -> {content, thinking, stop, inTok, outTok, seen}.
+function deltaOf(obj, ollama) {
+  if (ollama) {
+    const m = obj?.message || {};
+    return {
+      content: typeof m.content === 'string' ? m.content : '', thinking: typeof m.thinking === 'string' ? m.thinking : '',
+      stop: obj?.done_reason || (obj?.done ? 'stop' : undefined),
+      inTok: obj?.prompt_eval_count, outTok: obj?.eval_count, tools: m.tool_calls, seen: typeof m.content === 'string' || !!m.tool_calls,
+    };
+  }
+  const c = obj?.choices?.[0] || {};
+  const d = c.delta || c.message || {};
+  const think = d.reasoning_content ?? d.reasoning;
+  return {
+    content: typeof d.content === 'string' ? d.content : '', thinking: typeof think === 'string' ? think : '',
+    stop: c.finish_reason || undefined, inTok: obj?.usage?.prompt_tokens, outTok: obj?.usage?.completion_tokens,
+    tools: d.tool_calls, seen: typeof d.content === 'string' || typeof think === 'string' || !!c.finish_reason || !!d.tool_calls,
+  };
+}
+
+function* jsonLines(text) {
+  for (let line of text.split('\n')) {
+    line = line.trim();
+    if (line.startsWith('data:')) line = line.slice(5).trim();
+    if (!line || line === '[DONE]' || !line.startsWith('{')) continue;
+    try { yield JSON.parse(line); } catch { /* partial or non-JSON line */ }
+  }
+}
+
+// Whole response body (one JSON object, SSE or NDJSON) -> merged result.
+function assemble(body, ollama) {
+  let objs;
+  try { objs = [JSON.parse(body)]; } catch { objs = [...jsonLines(body)]; }
+  const r = { content: '', thinking: '', stop: undefined, inTok: 0, outTok: 0, seen: false, parsed: objs.length, tool_calls: [] };
+  const acc = [];
+  for (const o of objs) {
+    const d = deltaOf(o, ollama);
+    for (const [i, tc] of (Array.isArray(d.tools) ? d.tools : []).entries()) {
+      const slot = ollama ? acc.length : (tc.index ?? i);
+      const a = (acc[slot] ||= { id: '', name: '', args: '' });
+      a.id ||= tc.id || '';
+      if (tc.function?.name && !a.name) a.name = tc.function.name;
+      const raw = tc.function?.arguments;
+      a.args += typeof raw === 'string' ? raw : raw ? JSON.stringify(raw) : '';
+    }
+    r.content += d.content; r.thinking += d.thinking; r.seen ||= d.seen;
+    r.stop = d.stop || r.stop; r.inTok = d.inTok || r.inTok; r.outTok = d.outTok || r.outTok;
+  }
+  r.tool_calls = acc.filter((a) => a?.name).map((a, i) => {
+    let args = {};
+    try { args = a.args ? JSON.parse(a.args) : {}; } catch { /* bad arguments: the tool reports it */ }
+    return { id: a.id || `call_${i}`, name: a.name, args };
+  });
+  return r;
+}
+
+async function chatRaw({ config, api, model, messages, temperature, tool = 'chat', effort, tools }) {
   const ollama = api === 'ollama';
   const url = ollama ? `${config.base_url}/api/chat` : `${config.base_url}/v1/chat/completions`;
-  // An explicit output limit on both APIs: some servers default to a short one
-  // and would cut code off silently.
+  // Streamed, so the status tool can show progress. An explicit output limit on both APIs:
+  // some servers default to a short one and would cut code off silently.
   const body = ollama
-    ? { model, messages, stream: false, options: { temperature, num_ctx: config.num_ctx, num_predict: config.max_tokens } }
-    : { model, messages, temperature, max_tokens: config.max_tokens, stream: false };
+    ? { model, messages, stream: true, options: { temperature, num_ctx: config.num_ctx, num_predict: config.max_tokens } }
+    : { model, messages, temperature, max_tokens: config.max_tokens, stream: true, stream_options: { include_usage: true } };
   if (ollama && config.keep_alive !== '' && config.keep_alive !== undefined) body.keep_alive = config.keep_alive;
+  if (tools?.length) body.tools = tools;
+  if (effort) { if (ollama) body.think = effort; else body.reasoning_effort = effort; }
 
-  await acquireSlot(config.concurrency);
+  const run = { id: ++runSeq, tool, model, base_url: config.base_url, started: Date.now(), state: 'queued', lastTokenAt: 0, tokens: 0, thinking: '', answer: '' };
+  activeRuns.set(run.id, run);
+  const finishRun = (state) => {
+    run.state = state; run.ended = Date.now(); activeRuns.delete(run.id);
+    recentRuns.unshift(run); recentRuns.length = Math.min(recentRuns.length, 5);
+  };
+
+  let pending = '';
+  const onChunk = (buf) => {
+    pending += buf.toString('utf8');
+    const cut = pending.lastIndexOf('\n');
+    if (cut < 0) return;
+    const ready = pending.slice(0, cut);
+    pending = pending.slice(cut + 1);
+    for (const o of jsonLines(ready)) {
+      const d = deltaOf(o, ollama);
+      if (!d.content && !d.thinking) continue;
+      run.tokens++; run.lastTokenAt = Date.now();
+      run.state = d.content ? 'answering' : 'thinking';
+      run.thinking = (run.thinking + d.thinking).slice(-TAIL);
+      run.answer = (run.answer + d.content).slice(-TAIL);
+    }
+  };
+
   let data;
   try {
-    let text;
+    await acquireSlot(config.concurrency);
+    run.state = 'waiting for first token';
     try {
-      // Timer starts only now, after a slot was acquired. It covers the body too.
-      text = await fetchText(url, { method: 'POST', headers: authHeaders(config), body: JSON.stringify(body) }, config.timeout_ms);
-    } catch (err) {
-      throw new Error(`Backend request failed: POST ${url} (model "${model}"): ${err.message}`);
-    }
-    if (!text.ok) {
-      let hint = '';
-      if (text.status === 400 && /max_tokens|context length|maximum context|too long/i.test(text.body)) {
-        hint = ` (if the prompt plus max_tokens ${config.max_tokens} exceeds the model's context, lower max_tokens)`;
+      let text;
+      try {
+        // Timer starts only now, after a slot was acquired. It covers the body too.
+        text = await fetchText(url, { method: 'POST', headers: authHeaders(config), body: JSON.stringify(body), onChunk }, config.timeout_ms);
+      } catch (err) {
+        throw new Error(`Backend request failed: POST ${url} (model "${model}"): ${err.message}`);
       }
-      throw new Error(`Backend error: POST ${url} (model "${model}") returned HTTP ${text.status}: ${text.body.slice(0, 500)}${hint}`);
+      if (!text.ok) {
+        let hint = '';
+        if (text.status === 400 && /max_tokens|context length|maximum context|too long/i.test(text.body)) {
+          hint = ` (if the prompt plus max_tokens ${config.max_tokens} exceeds the model's context, lower max_tokens)`;
+        }
+        throw new Error(`Backend error: POST ${url} (model "${model}") returned HTTP ${text.status}: ${text.body.slice(0, 500)}${hint}`);
+      }
+      data = assemble(text.body, ollama);
+      if (!data.parsed) throw new Error(`Backend error: POST ${url} (model "${model}") returned non-JSON: ${text.body.slice(0, 300)}`);
+      if (!data.seen && !data.content && !data.thinking) {
+        throw new Error(`Backend error: POST ${url} (model "${model}") returned no message content: ${text.body.slice(0, 300)}`);
+      }
+    } finally {
+      releaseSlot();
     }
-    try {
-      data = JSON.parse(text.body);
-    } catch {
-      throw new Error(`Backend error: POST ${url} (model "${model}") returned non-JSON: ${text.body.slice(0, 300)}`);
-    }
-  } finally {
-    releaseSlot();
+  } catch (err) {
+    finishRun('failed');
+    throw err;
   }
+  finishRun('done');
 
-  let content;
-  let inTok;
-  let outTok;
-  let stop;
-  if (ollama) {
-    content = data?.message?.content;
-    inTok = data?.prompt_eval_count || 0;
-    outTok = data?.eval_count || 0;
-    stop = data?.done_reason;
-  } else {
-    content = data?.choices?.[0]?.message?.content;
-    inTok = data?.usage?.prompt_tokens || 0;
-    outTok = data?.usage?.completion_tokens || 0;
-    stop = data?.choices?.[0]?.finish_reason;
-  }
-  if (typeof content !== 'string') {
-    throw new Error(`Backend error: POST ${url} (model "${model}") returned no message content: ${JSON.stringify(data).slice(0, 300)}`);
-  }
+  const content = data.content;
+  const inTok = data.inTok;
+  const outTok = data.outTok || run.tokens;
+  const stop = data.stop;
   const warnings = [];
   // Some backends (Ollama) silently drop part of a prompt that doesn't fit next to
   // max_tokens. Compare what was read with a rough estimate of what was sent.
@@ -599,10 +716,11 @@ async function chatRaw({ config, api, model, messages, temperature }) {
   }
   const truncated = stop === 'length';
   if (truncated) {
-    warnings.push(`Warning: the model's output was cut off at max_tokens (${config.max_tokens}). `
-      + 'Raise max_tokens with configure, or ask for less.');
+    const key = config.capKey || 'max_tokens';
+    warnings.push(`Warning: the model's output was cut off at ${key} (${config.max_tokens}). `
+      + `Raise ${key} with configure${key === 'answer_tokens' ? ' (thinking models spend it on reasoning before the answer)' : ''}, or ask for less.`);
   }
-  return { content: stripThink(content), in_tok: inTok, out_tok: outTok, truncated, warning: warnings.join('\n') };
+  return { content: stripThink(content), in_tok: inTok, out_tok: outTok, truncated, warning: warnings.join('\n'), tool_calls: data.tool_calls };
 }
 
 // POST/GET with one timeout over headers and body. Uses node:http, not fetch:
@@ -610,7 +728,7 @@ async function chatRaw({ config, api, model, messages, temperature }) {
 // non-streamed answer from a slow, thinking or queued model sends its headers
 // only when it is done. Here only our own timeout applies. A reset mid-body is
 // a request failure. Returns {ok, status, body}.
-function fetchText(url, { method = 'GET', headers = {}, body } = {}, ms) {
+function fetchText(url, { method = 'GET', headers = {}, body, onChunk } = {}, ms) {
   return new Promise((resolve, reject) => {
     let u;
     try { u = new URL(url); } catch { return reject(new Error(`invalid URL ${url}`)); }
@@ -630,7 +748,7 @@ function fetchText(url, { method = 'GET', headers = {}, body } = {}, ms) {
     req.on('error', (err) => finish(reject, new Error(err.message || err.code || 'request failed')));
     req.on('response', (res) => {
       const chunks = [];
-      res.on('data', (c) => chunks.push(c));
+      res.on('data', (c) => { chunks.push(c); onChunk?.(c); });
       res.on('error', (err) => finish(reject, new Error(err.message || 'response error')));
       res.on('close', () => {
         if (!res.complete) return finish(reject, new Error('connection closed mid-response'));
@@ -675,6 +793,20 @@ export function jail(root, rel) {
 
 // Like jail, but also follows symlinks: a link inside the root that points out
 // of it is refused. Works for paths that do not exist yet.
+// Read access: the project root, or a directory listed in allow_dirs (never for writes).
+async function resolveReadable(root, rel, config) {
+  try {
+    return await jailReal(root, rel);
+  } catch (err) {
+    const real = await fs.realpath(path.resolve(root, expandHome(String(rel), process.env))).catch(() => null);
+    for (const dir of config.allow_dirs || []) {
+      const base = await realpathOr(dir);
+      if (real && (real === base || real.startsWith(base + path.sep))) return real;
+    }
+    throw err;
+  }
+}
+
 export async function jailReal(root, rel) {
   const abs = jail(root, rel);
   const realRoot = await realpathOr(root);
@@ -750,12 +882,10 @@ function seconds(ms) {
   return (ms / 1000).toFixed(1);
 }
 
-// Answers from offload/research are short; reserving the full max_tokens for them
-// would waste context that the material needs.
-const ANSWER_TOKENS = 2048;
-
+// offload/research answers are capped (answer_tokens) so the reply doesn't eat the context the
+// material needs. Thinking models spend this budget on reasoning first: raise answer_tokens for them.
 export function answerConfig(config) {
-  return { ...config, max_tokens: Math.min(config.max_tokens, ANSWER_TOKENS) };
+  return { ...config, max_tokens: Math.min(config.max_tokens, config.answer_tokens), capKey: config.answer_tokens < config.max_tokens ? 'answer_tokens' : 'max_tokens' };
 }
 
 // Rough token count. Common tokenizers (Qwen, Llama 3) split numbers into single
@@ -900,8 +1030,12 @@ export async function configure(args = {}, ctx = {}) {
   } catch (err) {
     modelsError = err.message;
   }
+  const endpoints = [];
+  for (const url of config.endpoints) {
+    try { endpoints.push({ url, up: true, models: (await modelInfo(config, url)).map((m) => m.id) }); } catch (err) { endpoints.push({ url, up: false, error: err.message }); }
+  }
   const resolved = {};
-  for (const tool of ['offload', 'delegate', 'research']) {
+  for (const tool of ['offload', 'delegate', 'research', 'review']) {
     const explicit = config[`${tool}_model`] || config.model;
     if (explicit) resolved[tool] = explicit;
     else if (models.length === 1) resolved[tool] = models[0];
@@ -917,12 +1051,14 @@ export async function configure(args = {}, ctx = {}) {
     api: config.api !== 'auto' ? api : reachable ? `${api} (auto-detected)` : 'unknown (backend unreachable)',
     reachable,
     models,
+    endpoints: endpoints.length ? endpoints : undefined,
     models_error: modelsError,
     resolved_models: resolved,
     warnings: warnings.length ? warnings : undefined,
     how_to_change: 'configure {"set": {"key": value}, "scope": "user"|"project"}; a null value removes the key. '
       + 'Applies on the next call, no restart. Env vars LLW_<KEY> override both files.',
   };
+  if (args.compact) { delete report.effective; delete report.sources; delete report.files; delete report.how_to_change; }
   return JSON.stringify(report, null, 2);
 }
 
@@ -932,7 +1068,8 @@ export async function configure(args = {}, ctx = {}) {
 
 const OFFLOAD_SYSTEM = 'You answer questions about the material provided by the user. '
   + 'Answer ONLY from that material. Quote exact lines, numbers and paths when they matter. '
-  + 'Be concise. If the material does not answer the question, say so plainly.';
+  + 'Be concise. If the material does not answer the question, say so plainly. '
+  + 'If it is only fragments (grep lines, snippets) and the question needs code or context that is not shown, say what is missing; never fill gaps from guesses.';
 
 export async function offload(args = {}, ctx = {}) {
   const started = Date.now();
@@ -947,7 +1084,7 @@ export async function offload(args = {}, ctx = {}) {
 
   const parts = [];
   for (const rel of files) {
-    const abs = await jailReal(root, rel);
+    const abs = await resolveReadable(root, rel, config);
     let bytes;
     try {
       bytes = await fs.readFile(abs);
@@ -975,8 +1112,7 @@ export async function offload(args = {}, ctx = {}) {
       + `${cut} characters were omitted from the middle (head and tail kept).`
     : '';
 
-  const api = await detectApi(config);
-  const model = await resolveModel(config, api, 'offload', args.model);
+  const { api, model } = await pickBackend(config, 'offload', args.model);
   ctx.progress?.(`${model} is reading the material`);
   let res;
   let ok = false;
@@ -985,6 +1121,7 @@ export async function offload(args = {}, ctx = {}) {
       config,
       api,
       model,
+      tool: 'offload',
       temperature: 0.1,
       messages: [
         { role: 'system', content: OFFLOAD_SYSTEM },
@@ -1011,11 +1148,18 @@ export async function offload(args = {}, ctx = {}) {
 // Tool: research
 // ---------------------------------------------------------------------------
 
-const RESEARCH_SYSTEM = 'You are a research assistant. Answer ONLY from the supplied sources. '
-  + 'Quote exact figures, version numbers and dates rather than paraphrasing them. '
-  + 'Cite the source number inline like [1] for every claim. '
-  + 'If the sources do not answer the question, say so plainly and state what they DO establish. '
-  + 'Never use knowledge that is not in the sources.';
+const RESEARCH_SYSTEM = `You are a research assistant. Follow this protocol exactly, in order.
+Use ONLY the supplied sources. Never use outside knowledge.
+
+STEP 1 - DECOMPOSE: split the question into 1-4 sub-questions, one line each.
+STEP 2 - EVIDENCE: for each sub-question, quote the exact sentence(s) from the sources that answer it, with the source number like [2]. Quote figures, versions and dates verbatim. If no source answers it, write "NO EVIDENCE".
+STEP 3 - GRADE: note for each source used: official/primary (docs, spec, vendor, paper) or secondary (blog, forum), and its date if shown. Prefer primary and newer sources.
+STEP 4 - CONFLICTS: list any claims where sources disagree, and say which source you trust and why. Write "none" if there are none.
+STEP 5 - ANSWER: answer the question in plain words. Every claim ends with its [n] citation. No claim without a quote from STEP 2.
+STEP 6 - VERIFY: re-read your answer. Delete any claim you cannot match to a quote.
+STEP 7 - CONFIDENCE: high / medium / low, and list what the sources did NOT establish.
+
+Output only STEP 5, STEP 4 (if conflicts), STEP 7, and a "Quotes" list from STEP 2. Do not show steps 1, 3 and 6.`;
 
 const MAX_RESEARCH_SOURCES = 10;
 const MAX_PAGE_BYTES = 5 * 1024 * 1024;
@@ -1280,8 +1424,7 @@ export async function research(args = {}, ctx = {}) {
     .map((s, n) => `### SOURCE [${n + 1}] ${s.title}\nURL: ${s.url}\n\n${s.text}`)
     .join('\n\n---\n\n');
 
-  const api = await detectApi(config);
-  const model = await resolveModel(config, api, 'research', args.model);
+  const { api, model } = await pickBackend(config, 'research', args.model);
   ctx.progress?.(`${model} is answering from ${sources.length} page${sources.length === 1 ? '' : 's'}`);
   let res;
   let ok = false;
@@ -1290,6 +1433,7 @@ export async function research(args = {}, ctx = {}) {
       config,
       api,
       model,
+      tool: 'research',
       temperature: 0.1,
       messages: [
         { role: 'system', content: RESEARCH_SYSTEM },
@@ -1511,8 +1655,7 @@ export async function delegate(args = {}, ctx = {}) {
 
   const { config } = await loadConfig({ ...ctx, cwd: root });
   const maxAttempts = Math.min(MAX_ATTEMPTS_CAP, Math.max(1, Number.isInteger(args.max_attempts) ? args.max_attempts : config.max_attempts));
-  const api = await detectApi(config);
-  const model = await resolveModel(config, api, 'delegate', args.model);
+  const { api, model } = await pickBackend(config, 'delegate', args.model);
   const showCode = args.show_code === true;
   const apply = args.apply !== false;
 
@@ -1541,6 +1684,7 @@ export async function delegate(args = {}, ctx = {}) {
         config,
         api,
         model,
+        tool: 'delegate',
         temperature: 0.2,
         messages: [
           { role: 'system', content: DELEGATE_SYSTEM },
@@ -1626,4 +1770,420 @@ export async function delegate(args = {}, ctx = {}) {
       in_tok: inTok, out_tok: outTok, ms: Date.now() - started,
     });
   }
+}
+
+
+// ---------------------------------------------------------------------------
+// Tool: models
+// ---------------------------------------------------------------------------
+
+async function modelInfo(config, url) {
+  const probe = { ...config, base_url: url };
+  const api = await detectApi(probe);
+  const res = await redacting(probe, () => fetchWithTimeout(
+    api === 'ollama' ? `${url}/api/tags` : `${url}/v1/models`, { headers: authHeaders(probe) }, 15000));
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const body = await res.json();
+  if (api === 'ollama') {
+    return (body.models || []).map((m) => ({
+      id: m.name || m.model, size_gb: m.size ? +(m.size / 1e9).toFixed(1) : undefined, params: m.details?.parameter_size,
+    }));
+  }
+  return (body.data || []).map((m) => ({ id: m.id, loaded: m.status?.value, context: m.context_length }));
+}
+
+export async function models(args = {}, ctx = {}) {
+  const { config } = await loadConfig(ctx);
+  const out = [];
+  for (const url of [config.base_url, ...config.endpoints]) {
+    try {
+      const list = await modelInfo(config, url);
+      for (const m of list) out.push({ ...m, endpoint: url, note: config.model_notes[m.id], default_for: ['offload', 'research', 'delegate', 'review'].filter((t) => (config[`${t}_model`] || config.model) === m.id) });
+    } catch (err) {
+      out.push({ endpoint: url, error: `unreachable: ${err.message}` });
+    }
+  }
+  const listed = new Set(out.map((m) => m.id));
+  for (const [id, note] of Object.entries(config.model_notes)) {
+    if (!listed.has(id)) out.push({ id, available: false, note: `${note} (not listed by any endpoint: not loaded or its server is down)` });
+  }
+  return JSON.stringify({
+    models: out,
+    how_to_choose: 'Pass the id as "model" on offload, research, delegate or review. Pick by task: big context for whole-file reads; '
+      + 'the strongest/slowest for review; a fast small one for log reading and simple lookups. '
+      + 'Entries with a "note" were described by the user. "loaded: unloaded" means the first call pays a load delay. '
+      + 'Add notes: configure {"set":{"model_notes":{"<id>":"when to use"}}}. Check progress of a running call with the status tool.',
+  }, null, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Tool: status
+// ---------------------------------------------------------------------------
+
+export async function status() {
+  const now = Date.now();
+  const show = (r) => {
+    const quiet = r.lastTokenAt ? now - r.lastTokenAt : now - r.started;
+    const verdict = r.state === 'done' || r.state === 'failed' ? r.state
+      : quiet > STUCK_AFTER_MS ? `POSSIBLY STUCK: no output for ${seconds(quiet)}s${r.tokens ? '' : ' (still loading or prompt-processing, or the backend hung)'}`
+      : 'working';
+    return [
+      `#${r.id} ${r.tool} · ${r.model} @ ${r.base_url} · ${r.state} · ${seconds((r.ended || now) - r.started)}s elapsed · ${r.tokens} tokens streamed · ${verdict}`,
+      r.thinking ? `  thinking (tail): ${r.thinking.replace(/\s+/g, ' ').slice(-400)}` : '',
+      r.answer ? `  answer (tail): ${r.answer.replace(/\s+/g, ' ').slice(-300)}` : '',
+    ].filter(Boolean).join('\n');
+  };
+  const active = [...activeRuns.values()];
+  const lines = [active.length ? `${active.length} running (${waiters.length} queued for a slot):` : 'Nothing running.'];
+  lines.push(...active.map(show));
+  if (recentRuns.length) lines.push('', 'Recently finished:', ...recentRuns.map(show));
+  lines.push('', 'Tip: tokens still rising = working. No new tokens for 60 s+ = thinking very long, still loading, or stuck; wait once more, then cancel and retry with a smaller input or another model.');
+  return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Tool: review
+// ---------------------------------------------------------------------------
+
+// Protocol: checklist-based inspection (a fixed checklist per change, as in formal
+// code inspections) + evidence-or-drop findings + a refute-your-own-findings pass
+// (verification questions, as in chain-of-verification). The skeleton is fixed; the
+// checklist ("lenses") is chosen per request: a PLAN call picks lenses from this
+// library (and may add its own) to fit the goal and the code; callers can pass their own.
+const LENS_LIBRARY = {
+  logic: 'wrong condition, off-by-one, inverted check, wrong operator, unreachable code',
+  'edge-cases': 'empty, null/undefined, zero, negative, huge input, unicode, duplicates, ordering',
+  errors: 'swallowed errors, missing checks, wrong error type, partial failure leaving bad state',
+  concurrency: 'races, shared mutable state, async ordering, missing locks or awaits',
+  security: 'injection, path traversal, authz gaps, secrets, unsafe deserialization, unvalidated input',
+  resources: 'leaks (files, sockets, timers, listeners), unbounded growth, missing cleanup',
+  contracts: 'changed signatures, return values or behaviour that callers rely on',
+  tests: 'changed behaviour with no test, or a test that cannot fail',
+  algorithms: 'nested loops over the same data, linear search where a Map/Set/index works, sort or copy inside a loop, repeated string concatenation',
+  'io-cost': 'one query/request/file read per item (N+1), the same resource read twice, independent awaits run in sequence, no batching, blocking I/O in an async path',
+  'redundant-work': 'loop-invariant work inside the loop, regex or parser rebuilt per call, JSON round trips, deep copies never mutated',
+  memory: 'whole file or result set loaded where streaming works, unbounded cache/array growth, large temporary arrays from chained map/filter',
+  caching: 'a pure, repeated, expensive computation with no cache (name the key and when it must be invalidated)',
+  parallelism: 'serial work that is safe to run in parallel, or parallel work with no limit',
+  readability: 'dead code, duplicated logic, names that mislead, functions doing several jobs',
+  'api-design': 'inconsistent naming, leaky abstractions, flags that change behaviour, hard-to-misuse-proof interfaces',
+};
+const DEFAULT_GOAL = 'find correctness bugs and security problems';
+const DEFAULT_LENSES = ['logic', 'edge-cases', 'errors', 'concurrency', 'security', 'resources', 'contracts', 'tests']
+  .map((name) => ({ name, look_for: LENS_LIBRARY[name] }));
+
+const FINDINGS_FORMAT = `## Findings
+### [HIGH|MEDIUM|LOW] path:line - short title
+- Lens: which lens found it
+- Code: \`quoted line\`
+- Evidence: scenario or cost
+- Fix: one concrete change
+- Verify: a test or measurement that would prove it (for speed: a benchmark or timing command)
+- Status: CONFIRMED|PLAUSIBLE
+
+(HIGH = wrong result, crash, data loss, security hole, or >10x cost on a hot path. MEDIUM = edge-case bug or 2-10x on a hot path. LOW = maintainability that can cause bugs. HIGH first.)
+## Not checked
+Code, callers, data sizes or call frequency you could not see; say what you assumed.
+If there are no findings write "## Findings" then "None found." Never invent findings to look thorough.`;
+
+export function reviewSystem(goal, lenses) {
+  const list = lenses.map((l, i) => `  ${i + 1}. ${l.name}: ${l.look_for}`).join('\n');
+  return `You are a senior code reviewer. Follow this protocol exactly, in order. Be precise and skeptical, not polite.
+GOAL OF THIS REVIEW: ${goal}
+Only report things that serve this goal.
+
+STEP 1 - TRIAGE: for each changed file or function, write one line: what it does and whether it matters for the goal (for speed goals: how often it runs and the size n it works on; for bug goals: what could break). Skip what does not matter.
+STEP 2 - INSPECT: check every lens below against every function that matters. Do not skip lenses.
+${list}
+STEP 3 - FINDINGS: a finding is valid only if it has ALL of: file and line; the exact code quoted; evidence (a concrete input or state -> wrong result for bugs; the cost now, the n where it hurts, and the cost after the fix for efficiency); one concrete fix; why existing code does not already prevent it. No evidence = not a finding. Drop trivia: style nits, and optimizations under 2x gain.
+STEP 4 - REFUTE: for each finding try to prove it wrong: is it already handled elsewhere in the code shown, is n really small, does the fix change behaviour (ordering, errors, side effects)? Delete refuted findings. Mark the rest CONFIRMED (you traced it) or PLAUSIBLE (depends on code or data you cannot see).
+STEP 5 - OUTPUT, in exactly this format and nothing else:
+
+${FINDINGS_FORMAT}`;
+}
+
+// PLAN call: pick and tailor the lenses for this goal and code. Falls back to the default set.
+export function parseLenses(text) {
+  const m = String(text).match(/\[[\s\S]*\]/);
+  if (!m) return null;
+  let arr;
+  try { arr = JSON.parse(m[0]); } catch { return null; }
+  const lenses = (Array.isArray(arr) ? arr : [])
+    .filter((l) => l && typeof l.name === 'string' && typeof l.look_for === 'string' && l.name.trim() && l.look_for.trim())
+    .slice(0, 10)
+    .map((l) => ({ name: l.name.trim().slice(0, 40), look_for: l.look_for.trim().slice(0, 300) }));
+  return lenses.length >= 2 ? lenses : null;
+}
+
+async function planLenses({ config, api, model, goal, sample }) {
+  const menu = Object.entries(LENS_LIBRARY).map(([k, v]) => `- ${k}: ${v}`).join('\n');
+  const res = await chat({
+    config: { ...config, max_tokens: Math.min(config.max_tokens, 2048) }, api, model, tool: 'review-plan', temperature: 0.1,
+    messages: [
+      { role: 'system', content: 'You design code-review checklists. Reply with ONLY a JSON array, no prose.' },
+      { role: 'user', content: `Goal of the review: ${goal}\n\nLibrary of checks:\n${menu}\n\n`
+        + 'Choose 4 to 8 checks that fit the goal AND the code sample below. Rename or rewrite them for this code (language, framework, domain), '
+        + 'and add checks of your own where the library has none. Drop checks that do not serve the goal.\n'
+        + 'Reply as: [{"name":"short-name","look_for":"specific things to look for in this code"}]\n\n'
+        + `Code sample:\n${sample}` },
+    ],
+  });
+  return parseLenses(res.content);
+}
+
+
+// Read-only lookup tools the reviewing model may call to follow callers and definitions.
+const LOOKUP_TOOLS = [
+  { type: 'function', function: { name: 'read_file', description: 'Read lines of a file in the project (read-only), with line numbers. Use it to see callers, definitions or code outside the shown diff.',
+    parameters: { type: 'object', properties: { path: { type: 'string' }, start: { type: 'integer', description: 'first line (default 1)' }, end: { type: 'integer', description: 'last line (default start+199, max 300 lines)' } }, required: ['path'] } } },
+  { type: 'function', function: { name: 'grep', description: 'Search the project with an extended regex. Returns file:line:text (max 60 lines). Use it to find callers and usages.',
+    parameters: { type: 'object', properties: { pattern: { type: 'string' }, path: { type: 'string', description: 'file or directory (default: project root)' } }, required: ['pattern'] } } },
+  { type: 'function', function: { name: 'list_files', description: 'List the entries of a directory (max 150), directories end with /.',
+    parameters: { type: 'object', properties: { path: { type: 'string', description: 'directory (default: project root)' } } } } },
+];
+
+const lookupNote = (steps) => `\n\nLOOKUP TOOLS: you may call read_file, grep and list_files (read-only) before you report. Use them to check callers, definitions and whether a problem is already handled elsewhere. At most ${steps} calls. Do not report something a lookup would settle without looking.`;
+
+async function runLookup(root, config, name, args = {}) {
+  try {
+    if (name === 'read_file') {
+      const abs = await resolveReadable(root, args.path, config);
+      const bytes = await fs.readFile(abs);
+      if (bytes.subarray(0, 8192).includes(0)) return 'Error: binary file';
+      const lines = decodeText(bytes).split('\n');
+      const start = Math.max(1, Number.isInteger(args.start) ? args.start : 1);
+      const end = Math.min(lines.length, start + 299, Number.isInteger(args.end) ? args.end : start + 199);
+      const body = lines.slice(start - 1, end).map((l, i) => `${start + i}: ${l}`).join('\n');
+      return `${toPosix(path.relative(root, abs))} lines ${start}-${end} of ${lines.length}\n${body.slice(0, 14000)}`;
+    }
+    if (name === 'grep') {
+      if (typeof args.pattern !== 'string' || !args.pattern || args.pattern.length > 200) return 'Error: pattern must be a string of 1-200 characters';
+      const abs = args.path ? await resolveReadable(root, args.path, config) : root;
+      const isDir = (await fs.stat(abs)).isDirectory();
+      const r = await run('git', ['grep', '--no-index', '--exclude-standard', '-n', '-I', '-E', '-e', args.pattern, '--', isDir ? '.' : path.basename(abs)], { cwd: isDir ? abs : path.dirname(abs), timeout: 20000 });
+      const out = r.stdout.split('\n').filter(Boolean);
+      if (!out.length) return r.code > 1 ? `Error: ${(r.stderr || 'grep failed').trim().slice(0, 200)}` : 'No matches';
+      return out.slice(0, 60).map((l) => (isDir ? `${toPosix(path.relative(root, path.join(abs, l.split(':')[0])))}:${l.split(':').slice(1).join(':')}` : `${toPosix(path.relative(root, abs))}:${l}`)).join('\n') + (out.length > 60 ? `\n[... ${out.length - 60} more matches]` : '');
+    }
+    if (name === 'list_files') {
+      const abs = args.path ? await resolveReadable(root, args.path, config) : root;
+      const ents = (await fs.readdir(abs, { withFileTypes: true })).filter((e) => e.name !== '.git' && e.name !== 'node_modules');
+      return ents.slice(0, 150).map((e) => e.name + (e.isDirectory() ? '/' : '')).join('\n') + (ents.length > 150 ? `\n[... ${ents.length - 150} more]` : '');
+    }
+    return `Error: unknown tool "${name}"`;
+  } catch (err) {
+    return `Error: ${err.message}`;
+  }
+}
+
+// chat with tool calling: runs lookups until the model answers (at most LOOKUP_STEPS rounds).
+// Without tools it is one plain chat call. Returns the final chat result with summed tokens.
+export async function agentChat(opts, lookup) {
+  if (!lookup) return chat(opts);
+  const messages = [...opts.messages];
+  const total = { in_tok: 0, out_tok: 0 };
+  const warnings = new Set();
+  for (let step = 0; ; step++) {
+    const last = step >= (lookup.steps || 8);
+    if (last) messages.push({ role: 'user', content: 'Lookup budget used up. Write the final answer now, in the required format.' });
+    const res = await chat({ ...opts, messages, tools: last ? undefined : LOOKUP_TOOLS });
+    total.in_tok += res.in_tok; total.out_tok += res.out_tok;
+    if (res.warning) warnings.add(res.warning);
+    if (!res.tool_calls.length || last) return { ...res, ...total, warning: [...warnings].join('\n') };
+    const ollama = opts.api === 'ollama';
+    messages.push({
+      role: 'assistant', content: res.content || '',
+      tool_calls: res.tool_calls.map((c) => ({ id: c.id, type: 'function', function: { name: c.name, arguments: ollama ? c.args : JSON.stringify(c.args) } })),
+    });
+    for (const c of res.tool_calls) {
+      opts.onLookup?.(c);
+      messages.push({ role: 'tool', tool_call_id: c.id, name: c.name, content: await runLookup(lookup.root, lookup.config, c.name, c.args) });
+    }
+  }
+}
+
+const VERIFY_SYSTEM = (goal) => `You are the verifier of a code review. Goal of the review: ${goal}
+Below are the code and CANDIDATE findings from several reviewers, each reviewer covering one lens. Reviewers over-claim. Follow this protocol exactly:
+STEP 1 - LOCATE: for each candidate, find the quoted code. If it does not exist as quoted, drop the candidate.
+STEP 2 - REFUTE: try to prove it wrong: is it handled elsewhere (use the lookup tools), is the scenario impossible, is n really small, does the fix change behaviour? Drop refuted candidates.
+STEP 3 - MERGE: candidates with the same root cause become one finding; keep the strongest evidence.
+STEP 4 - RANK: HIGH first. Mark CONFIRMED only if you traced it yourself.
+STEP 5 - OUTPUT in exactly the format below. Never add findings that no reviewer reported.
+${FINDINGS_FORMAT}`;
+
+// Review depth levels. `auto` picks one from the size and risk of the material.
+export const DEPTHS = {
+  quick: { plan: false, perLens: false, verify: false, lookup: false, gap: false, steps: 0 },
+  standard: { plan: true, perLens: false, verify: false, lookup: false, gap: false, steps: 0 },
+  thorough: { plan: true, perLens: true, verify: true, lookup: true, gap: false, steps: 8 },
+  exhaustive: { plan: true, perLens: true, verify: true, lookup: true, gap: true, steps: 16, effort: 'xhigh' },
+};
+const DEPTH_ALIAS = { normal: 'standard', deep: 'thorough' };
+const RISKY = /\b(auth\w*|secur\w*|crypto\w*|password|token|secret|payment|sql|inject\w*|exec|spawn|eval|lock|concurren\w*|race|migrat\w*|audit|careful\w*)\b/i;
+
+// Pure: the size/risk rule behind depth:"auto". Auto never picks exhaustive unless the goal says so.
+export function pickDepth({ lines, goal, material }) {
+  const why = [`${lines} changed lines`];
+  let level = lines < 40 ? 0 : lines < 300 ? 1 : 2;
+  if (RISKY.test(goal) || RISKY.test(material.slice(0, 20000))) { level = Math.min(2, level + 1); why.push('risky area or goal'); }
+  if (/\b(exhaustive|every|as thorough as possible|leave nothing)\b/i.test(goal)) { level = 3; why.push('goal asks for exhaustive'); }
+  return { name: ['quick', 'standard', 'thorough', 'exhaustive'][level], why: why.join(', ') };
+}
+
+function splitDiff(diff) {
+  return diff.split(/^(?=diff --git )/m).filter(Boolean);
+}
+
+export async function review(args = {}, ctx = {}) {
+  const started = Date.now();
+  const files = args.files ?? [];
+  if (!Array.isArray(files)) throw new Error('"files" must be an array of paths');
+  if (args.goal !== undefined && (typeof args.goal !== 'string' || !args.goal.trim())) throw new Error('"goal" must be a non-empty string');
+  if (args.lenses !== undefined && !Array.isArray(args.lenses)) throw new Error('"lenses" must be an array of strings or {name, look_for} objects');
+  if (args.base !== undefined && (typeof args.base !== 'string' || !args.base || args.base.startsWith('-'))) throw new Error('"base" must be a git ref like "main" or "HEAD~3"');
+  const goal = args.goal?.trim() || DEFAULT_GOAL;
+  const wanted = DEPTH_ALIAS[args.depth] || args.depth || 'auto';
+  if (wanted !== 'auto' && !DEPTHS[wanted]) throw new Error('"depth" must be "auto", "quick", "standard", "thorough" or "exhaustive"');
+
+  const loaded = await loadConfig(ctx);
+  const config = { ...loaded.config, max_tokens: Math.max(loaded.config.max_tokens, 16384) };
+  const root = loaded.root;
+
+  // Material: the diff (with 20 lines of context) or whole files.
+  const units = [];
+  if (files.length) {
+    for (const rel of files) {
+      const abs = await resolveReadable(root, rel, config);
+      const bytes = await fs.readFile(abs).catch((err) => { throw new Error(`Cannot read "${rel}": ${err.message}`); });
+      if (bytes.subarray(0, 8192).includes(0)) throw new Error(`"${rel}" looks like a binary file`);
+      const numbered = decodeText(bytes).split('\n').map((l, i) => `${i + 1}: ${l}`).join('\n');
+      units.push(`### File: ${toPosix(path.relative(root, abs))} (line numbers prefixed)\n${numbered}`);
+    }
+  } else {
+    const diff = await git(['diff', '-U20', args.base || 'HEAD'], root);
+    if (!diff.trim()) throw new Error(`No changes to review (git diff ${args.base || 'HEAD'} is empty). Pass "base" (e.g. "main") to review a branch, or "files".`);
+    units.push(...splitDiff(diff));
+  }
+
+  const { api, model } = await pickBackend(config, 'review', args.model);
+  try {
+    const info = (await modelInfo(config, config.base_url)).find((m) => m.id === model);
+    if (info?.context && config.num_ctx === DEFAULTS.num_ctx) config.num_ctx = info.context;
+  } catch { /* context unknown: keep num_ctx */ }
+
+  const material = units.join('\n');
+  const lines = files.length ? material.split('\n').length : material.split('\n').filter((l) => /^[+-](?![+-]{2})/.test(l)).length;
+  const picked = wanted === 'auto' ? pickDepth({ lines, goal, material }) : { name: wanted, why: 'requested' };
+  const level = DEPTHS[picked.name];
+  const deep = level.perLens;
+  const effort = args.effort || level.effort;
+
+  // Lenses: the caller's, else planned for this goal and code, else the default bug set.
+  let lenses = args.lenses?.length
+    ? args.lenses.map((l) => (typeof l === 'string' ? { name: l.slice(0, 40), look_for: l } : { name: String(l.name || 'custom'), look_for: String(l.look_for || l.name) }))
+    : null;
+  let planned = 'given';
+  if (!lenses && level.plan) {
+    ctx.progress?.(`${model} is planning the checklist`);
+    try { lenses = await planLenses({ config, api, model, goal, sample: units.join('\n').slice(0, 6000) }); } catch { lenses = null; }
+    planned = lenses ? 'planned' : 'default';
+  }
+  lenses ||= DEFAULT_LENSES;
+  const system = reviewSystem(goal, lenses);
+  // Lookup tools (read_file, grep, list_files) default on for deep reviews.
+  const lookup = (args.lookup ?? level.lookup) ? { root, config, steps: level.steps || 8 } : null;
+
+  // Group units so each group fits the model's context (minus the protocol).
+  const budget = inputCharBudget(config, units.join('\n')) - system.length;
+  const groups = [];
+  let cur = '';
+  for (const u of units) {
+    // ponytail: a single file bigger than the budget is cut in the middle; split per hunk if that bites
+    const piece = u.length > budget ? cutMiddle(u, Math.max(1000, budget)).text : u;
+    if (cur && cur.length + piece.length > budget) { groups.push(cur); cur = ''; }
+    cur += `${piece}\n`;
+  }
+  if (cur) groups.push(cur);
+
+  const focus = args.focus ? `\n\nExtra focus from the requester: ${args.focus}` : '';
+  const parts = [];
+  let inTok = 0;
+  let outTok = 0;
+  const warnings = new Set();
+  let ok = false;
+  try {
+    const note = lookup ? lookupNote(lookup.steps) : '';
+    const ask = (sys, group, i) => agentChat({
+      config, api, model, tool: 'review', temperature: 0.1, effort,
+      messages: [
+        { role: 'system', content: sys + note },
+        { role: 'user', content: `# Code to review${groups.length > 1 ? ` (part ${i + 1} of ${groups.length})` : ''}\n${group}${focus}\n\nNow run the protocol, every step in order.` },
+      ],
+      onLookup: (c) => ctx.progress?.(`${model}: ${c.name} ${JSON.stringify(c.args).slice(0, 80)}`),
+    }, lookup);
+    const tally = (res) => { inTok += res.in_tok; outTok += res.out_tok; if (res.warning) warnings.add(res.warning); };
+    for (const [i, group] of groups.entries()) {
+      const label = groups.length > 1 ? `# Part ${i + 1}/${groups.length}\n` : '';
+      if (!deep) {
+        ctx.progress?.(`${model} is reviewing part ${i + 1}/${groups.length}`);
+        const res = await ask(system, group, i);
+        tally(res);
+        parts.push(label + (res.content || '(empty answer)'));
+        continue;
+      }
+      // Deep: one focused pass per lens, in parallel, then one verifier pass over all candidates.
+      ctx.progress?.(`${model} is running ${lenses.length} focused passes in parallel (part ${i + 1}/${groups.length})`);
+      const passes = await Promise.all(lenses.map(async (l) => {
+        const res = await ask(reviewSystem(goal, [l]), group, i);
+        tally(res);
+        return { lens: l.name, text: res.content };
+      }));
+      const candidates = passes.filter((x) => x.text && !/^\s*## Findings\s*None found\.?\s*$/i.test(x.text.split('## Not checked')[0]));
+      if (!candidates.length) { parts.push(`${label}## Findings\nNone found. (${lenses.length} focused passes, no candidates.)`); continue; }
+      ctx.progress?.(`${model} is verifying ${candidates.length} candidate reports`);
+      const cand = candidates.map((x) => `### Reviewer: ${x.lens}\n${x.text}`).join('\n\n');
+      const res = await agentChat({
+        config, api, model, tool: 'review-verify', temperature: 0.1, effort,
+        messages: [
+          { role: 'system', content: VERIFY_SYSTEM(goal) + note },
+          { role: 'user', content: `# Code\n${group}\n\n# Candidate findings\n${cand}\n\nNow run the protocol, every step in order.` },
+        ],
+        onLookup: (c) => ctx.progress?.(`${model} (verify): ${c.name} ${JSON.stringify(c.args).slice(0, 80)}`),
+      }, lookup);
+      tally(res);
+      let verified = res.content || '(empty answer)';
+      if (level.gap) {
+        // Exhaustive: a "what did we miss" sweep, verified again, appended.
+        ctx.progress?.(`${model} is sweeping for missed issues`);
+        const gap = await agentChat({
+          config, api, model, tool: 'review-gap', temperature: 0.2, effort,
+          messages: [
+            { role: 'system', content: reviewSystem(goal, [{ name: 'missed-issues', look_for: 'anything serving the goal that the findings below do NOT already cover: other functions, other files, interactions between changes, assumptions that are never checked' }]) + note },
+            { role: 'user', content: `# Code to review\n${group}\n\n# Already found (do not repeat)\n${verified}\n\nNow run the protocol, every step in order.` },
+          ],
+          onLookup: (c) => ctx.progress?.(`${model} (gap): ${c.name} ${JSON.stringify(c.args).slice(0, 80)}`),
+        }, lookup);
+        tally(gap);
+        if (gap.content && !/^\s*## Findings\s*None found/i.test(gap.content)) {
+          const second = await agentChat({
+            config, api, model, tool: 'review-verify', temperature: 0.1, effort,
+            messages: [
+              { role: 'system', content: VERIFY_SYSTEM(goal) + note },
+              { role: 'user', content: `# Code\n${group}\n\n# Candidate findings\n### Reviewer: missed-issues\n${gap.content}\n\nNow run the protocol, every step in order.` },
+            ],
+          }, lookup);
+          tally(second);
+          if (second.content && !/^\s*## Findings\s*None found/i.test(second.content)) verified += `\n\n## Additional findings (second sweep)\n${second.content.replace(/^\s*## Findings\s*/i, '')}`;
+        }
+      }
+      parts.push(label + verified);
+    }
+    ok = true;
+  } finally {
+    await logRun(config, { tool: 'review', model, api, ok, attempts: 1, in_tok: inTok, out_tok: outTok, ms: Date.now() - started });
+  }
+  return [...parts, ...warnings,
+    `Goal: ${goal}\nLenses (${planned}): ${lenses.map((l) => l.name).join(', ')}\nDepth: ${picked.name} (${picked.why})${lookup ? ' · lookup tools on' : ''}`,
+    `— ${model} · ${seconds(Date.now() - started)}s · ${groups.length} part${groups.length === 1 ? '' : 's'} · ${inTok} input tokens read locally. `
+    + 'Local-model findings are leads: confirm each HIGH finding in the code; for speed claims, measure before and after.'].join('\n\n');
 }

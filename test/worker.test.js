@@ -433,7 +433,7 @@ describe('config', SUITE, () => {
       report = JSON.parse(await configure({ set: { model: 'a', delegate_model: 'b', num_ctx: 4096 }, scope: 'project' }, ctx));
       assert.equal(report.effective.model, 'a');
       assert.equal(report.sources.model, 'project');
-      assert.deepEqual(report.resolved_models, { offload: 'a', delegate: 'b', research: 'a' });
+      assert.deepEqual(report.resolved_models, { offload: 'a', delegate: 'b', research: 'a', review: 'a' });
       const file = JSON.parse(await fs.readFile(path.join(root, '.localize.json'), 'utf8'));
       assert.deepEqual(file, { model: 'a', delegate_model: 'b', num_ctx: 4096 });
 
@@ -494,7 +494,7 @@ describe('backend', SUITE, () => {
       assert.equal(r1.content, 'from ollama');
       assert.equal(ol.requests[0].url, '/api/chat');
       assert.equal(ol.requests[0].body.options.num_ctx, 1234);
-      assert.equal(ol.requests[0].body.stream, false);
+      assert.equal(ol.requests[0].body.stream, true);
 
       const r2 = await chat({ config: oaCfg, api: 'openai', model: 'm', messages, temperature: 0.1 });
       assert.equal(r2.content, 'from openai', 'think block stripped');
@@ -704,7 +704,7 @@ describe('MCP stdio', SUITE, () => {
     assert.equal(init.result.serverInfo.name, 'localize');
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
     const list = await rpc({ id: 2, method: 'tools/list' });
-    assert.deepEqual(list.result.tools.map((t) => t.name).sort(), ['configure', 'delegate', 'offload', 'research']);
+    assert.deepEqual(list.result.tools.map((t) => t.name).sort(), ['configure', 'delegate', 'models', 'offload', 'research', 'review', 'status']);
     assert.deepEqual((await rpc({ id: 3, method: 'ping' })).result, {});
     assert.equal((await rpc({ id: 4, method: 'nope' })).error.code, -32601);
     const bad = await rpc({ id: 5, method: 'tools/call', params: { name: 'offload', arguments: {} } });
@@ -754,5 +754,150 @@ describe('SessionStart hook', () => {
     const r = await runHook({ HOME: home, XDG_CONFIG_HOME: path.join(home, '.config') });
     assert.equal(r.code, 0);
     assert.match(JSON.parse(r.out).hookSpecificOutput.additionalContext, /- offload:/);
+  });
+});
+
+describe('models, status, review', () => {
+  test('models lists endpoints with notes; review runs the protocol on a diff; status shows the run', async () => {
+    const { models, review, status } = await import('../src/worker.js');
+    const be = await fakeBackend({ kind: 'openai', models: ['big', 'small'], reply: () => '## Findings\nNone found.' });
+    try {
+      const root = await makeRepo();
+      await write(path.join(root, 'README.md'), 'changed\n');
+      const ctx = await makeCtx(root, { LLW_BASE_URL: be.url, LLW_API: 'openai', LLW_MODEL_NOTES: '{"big":"deep review"}' });
+      const list = JSON.parse(await models({}, ctx));
+      assert.deepEqual(list.models.map((m) => m.id), ['big', 'small']);
+      assert.equal(list.models[0].note, 'deep review');
+
+      const out = await review({ model: 'big', focus: 'edge cases' }, ctx);
+      assert.match(out, /None found/);
+      const last = be.requests.at(-1);
+      assert.match(last.user, /diff --git a\/README.md/);
+      assert.match(last.user, /edge cases/);
+      assert.match(last.body.messages[0].content, /STEP 4 - REFUTE/);
+      assert.match(await status(), /Nothing running[\s\S]*review · big/);
+    } finally {
+      await be.close();
+    }
+  });
+});
+
+describe('review goal and lenses', () => {
+  test('goal plans lenses, caller lenses skip planning, bad plan falls back, parseLenses is strict', async () => {
+    const { review, parseLenses } = await import('../src/worker.js');
+    const plan = '[{"name":"n-plus-one","look_for":"query per row"},{"name":"hot-loops","look_for":"work in loops"}]';
+    const be = await fakeBackend({ kind: 'openai', models: ['big'], reply: (e) => (/design code-review checklists/.test(e.body.messages[0].content) ? plan : '## Findings\nNone found.') });
+    try {
+      const root = await makeRepo();
+      await write(path.join(root, 'README.md'), 'changed\n');
+      const ctx = await makeCtx(root, { LLW_BASE_URL: be.url, LLW_API: 'openai', LLW_MODEL: 'big' });
+      const out = await review({ goal: 'find speed improvements', depth: 'standard' }, ctx);
+      assert.equal(be.requests.length, 2);
+      const sys = be.requests[1].body.messages[0].content;
+      assert.match(sys, /GOAL OF THIS REVIEW: find speed improvements/);
+      assert.match(sys, /n-plus-one: query per row/);
+      assert.match(out, /Lenses \(planned\): n-plus-one, hot-loops/);
+
+      await review({ lenses: ['cache misses'], depth: 'standard' }, ctx);
+      assert.equal(be.requests.length, 3, 'custom lenses skip the plan call');
+      assert.match(be.requests[2].body.messages[0].content, /cache misses/);
+
+      assert.equal(parseLenses('no json'), null);
+      assert.equal(parseLenses('[{"name":"a","look_for":"b"}]'), null, 'needs at least 2');
+      await assert.rejects(review({ goal: '  ' }, ctx), /"goal" must be/);
+    } finally {
+      await be.close();
+    }
+  });
+});
+
+describe('real-run fixes', () => {
+  test('answer_tokens caps offload and is named in the warning; allow_dirs reads outside the root; unlisted notes and endpoint health show', async () => {
+    const { offload, models, configure } = await import('../src/worker.js');
+    const be = await fakeBackend({ kind: 'openai', models: ['m'], reply: () => ({ content: 'cut', truncated: true }) });
+    try {
+      const root = await makeRepo();
+      const outside = await tmpdir('llw-outside-');
+      await write(path.join(outside, 'notes.txt'), 'hello outside\n');
+      const env = { LLW_BASE_URL: be.url, LLW_API: 'openai', LLW_MODEL: 'm', LLW_ANSWER_TOKENS: '100', LLW_MAX_TOKENS: '5000', LLW_ENDPOINTS: 'http://127.0.0.1:1', LLW_MODEL_NOTES: '{"gone":"old"}' };
+      const ctx = await makeCtx(root, env);
+      await assert.rejects(offload({ task: 'q', files: [path.join(outside, 'notes.txt')] }, ctx), /outside the project root/);
+      const ctx2 = await makeCtx(root, { ...env, LLW_ALLOW_DIRS: outside });
+      const out = await offload({ task: 'q', files: [path.join(outside, 'notes.txt')] }, ctx2);
+      assert.match(out, /cut off at answer_tokens \(100\)/);
+      assert.equal(be.requests.at(-1).body.max_tokens, 100);
+      const list = JSON.parse(await models({}, ctx2));
+      assert.ok(list.models.some((m) => m.id === 'gone' && m.available === false));
+      const cfg = JSON.parse(await configure({ compact: true }, ctx2));
+      assert.equal(cfg.endpoints[0].up, false);
+      assert.equal(cfg.effective, undefined);
+    } finally {
+      await be.close();
+    }
+  });
+});
+
+describe('deep review with lookup tools', () => {
+  test('one pass per lens, tool calls are answered from the repo, a verifier merges', async () => {
+    const { review } = await import('../src/worker.js');
+    const call = (name, args) => (res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+    };
+    const be = await fakeBackend({
+      kind: 'openai', models: ['big'],
+      reply: (e) => {
+        const msgs = e.body.messages;
+        if (/verifier/.test(msgs[0].content)) return '## Findings\n### [HIGH] README.md:1 - merged';
+        if (msgs.some((m) => m.role === 'tool')) return '## Findings\n### [LOW] README.md:1 - from a lens';
+        return /lens-a/.test(msgs[0].content) ? call('read_file', { path: 'README.md' }) : call('grep', { pattern: 'chang' });
+      },
+    });
+    try {
+      const root = await makeRepo();
+      await write(path.join(root, 'README.md'), 'changed\n');
+      const ctx = await makeCtx(root, { LLW_BASE_URL: be.url, LLW_API: 'openai', LLW_MODEL: 'big' });
+      const out = await review({ depth: 'deep', lenses: [{ name: 'lens-a', look_for: 'x' }, { name: 'lens-b', look_for: 'y' }] }, ctx);
+      assert.match(out, /merged/);
+      assert.match(out, /Depth: thorough/);
+      const tools = be.requests.flatMap((r) => r.body.messages.filter((m) => m.role === 'tool').map((m) => m.content));
+      assert.ok(tools.some((t) => /README.md lines 1-2 of/.test(t) && /1: changed/.test(t)), 'read_file result');
+      assert.ok(tools.some((t) => /README.md:1:changed/.test(t)), 'grep result');
+      assert.ok(be.requests.every((r) => r.body.tools?.length === 3));
+      const e = await review({ depth: 'deep', lenses: ['z', 'w'], lookup: false }, ctx).catch((x) => x);
+      assert.ok(typeof e === 'string' || e instanceof Error);
+    } finally {
+      await be.close();
+    }
+  });
+});
+
+describe('review depth levels', () => {
+  test('pickDepth scales with size, risk and an exhaustive goal; bad depth errors', async () => {
+    const { pickDepth, review } = await import('../src/worker.js');
+    assert.equal(pickDepth({ lines: 10, goal: 'bugs', material: 'x' }).name, 'quick');
+    assert.equal(pickDepth({ lines: 100, goal: 'bugs', material: 'x' }).name, 'standard');
+    assert.equal(pickDepth({ lines: 800, goal: 'bugs', material: 'x' }).name, 'thorough');
+    assert.equal(pickDepth({ lines: 10, goal: 'check auth', material: 'x' }).name, 'standard', 'risk bumps one level');
+    assert.equal(pickDepth({ lines: 10, goal: 'be exhaustive', material: 'x' }).name, 'exhaustive');
+    await assert.rejects(review({ depth: 'max' }, {}), /"depth" must be/);
+  });
+  test('quick = one call, no plan; exhaustive uses xhigh effort', async () => {
+    const { review } = await import('../src/worker.js');
+    const be = await fakeBackend({ kind: 'openai', models: ['big'], reply: () => '## Findings\nNone found.' });
+    try {
+      const root = await makeRepo();
+      await write(path.join(root, 'README.md'), 'changed\n');
+      const ctx = await makeCtx(root, { LLW_BASE_URL: be.url, LLW_API: 'openai', LLW_MODEL: 'big' });
+      const out = await review({ depth: 'quick' }, ctx);
+      assert.equal(be.requests.length, 1);
+      assert.match(out, /Depth: quick \(requested\)/);
+      be.requests.length = 0;
+      await review({ depth: 'exhaustive', lenses: ['a', 'b'] }, ctx);
+      assert.equal(be.requests.length, 2, 'all passes None: no verifier or sweep needed');
+      assert.equal(be.requests.at(-1).body.reasoning_effort, 'xhigh');
+    } finally {
+      await be.close();
+    }
   });
 });

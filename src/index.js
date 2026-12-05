@@ -4,7 +4,7 @@
 
 import { readFileSync } from 'node:fs';
 import readline from 'node:readline';
-import { configure, offload, research, delegate, CONFIG_KEYS } from './worker.js';
+import { configure, offload, research, delegate, review, models, status, CONFIG_KEYS } from './worker.js';
 
 console.log = console.error;
 
@@ -21,7 +21,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         task: { type: 'string', description: 'The question to answer from the material.' },
-        files: { type: 'array', items: { type: 'string' }, description: 'Paths relative to the git root (or cwd outside a repo).' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Paths relative to the git root (or cwd outside a repo), or absolute paths inside the allow_dirs config.' },
         command: { type: 'string', description: 'Shell command whose stdout+stderr is the material (e.g. a test run).' },
         model: { type: 'string', description: 'Override the configured model for this call.' },
       },
@@ -74,6 +74,39 @@ const TOOLS = [
     },
   },
   {
+    name: 'review',
+    description: 'Thorough code review by the LOCAL model, using a fixed step-by-step protocol (scope, checklist inspection, evidence-backed findings, self-refutation). '
+      + 'Give a free-text goal (bugs, speed, security, readability...): the checklist is planned for it and the code, and findings need evidence. '
+      + 'Reviews your uncommitted changes (git diff vs HEAD), a branch (base:"main"), or whole files. Big diffs are split to fit the model. '
+      + 'Use the strongest model for this (call models first). Findings are leads: confirm HIGH ones in the code.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        base: { type: 'string', description: 'Git ref to diff against (default HEAD = uncommitted changes). E.g. "main".' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Review these whole files instead of a diff.' },
+        goal: { type: 'string', description: 'What the review is for, in your own words, e.g. "find speed and memory improvements in the hot paths" or "check the auth change for security holes". Default: correctness bugs and security. The checklist is planned from the goal and the code.' },
+        depth: { type: 'string', enum: ['auto', 'quick', 'standard', 'thorough', 'exhaustive'], description: 'How hard to review. auto (default) picks from size and risk. quick: 1 call, default checklist, for a few lines or a sanity check. standard: planned checklist, 1 call, for a normal change (<300 lines). thorough: one parallel pass per checklist item + verifier + lookup tools, for big, risky or pre-merge code (security, concurrency, money, data). exhaustive: thorough + xhigh effort + 16 lookups + a missed-issues sweep, only when asked or the stakes are high. Each level is several times slower than the last.' },
+        lookup: { type: 'boolean', description: 'Let the model call read_file, grep and list_files (read-only) to follow callers and definitions. Default: on for thorough and exhaustive, off below.' },
+        lenses: { type: 'array', items: { type: 'string' }, description: 'Optional: your own checklist items (skips planning), e.g. ["N+1 queries", "unbounded caches"].' },
+        focus: { type: 'string', description: 'Optional extra concern, e.g. "auth and concurrency".' },
+        model: { type: 'string', description: 'Model id from the models tool.' },
+        effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh'], description: 'Reasoning effort, if the model supports it.' },
+      },
+    },
+  },
+  {
+    name: 'models',
+    description: 'List the models available on the configured backend(s): id, context size, loaded state, size, and the user\'s notes on when to use each. '
+      + 'Call before review/research/delegate to choose the model that fits the task, then pass its id as "model".',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'status',
+    description: 'What the local model calls are doing right now: per running call the model, elapsed time, tokens streamed, the tail of its thinking and answer, '
+      + 'and whether it looks stuck. Call it in parallel with a long review/research/delegate, or from another agent, to tell working from hung.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
     name: 'configure',
     description: 'Set up or change localize (backend URL, models, search, which tools to use automatically via auto_use). No arguments: effective config, where each value comes from, '
       + 'config file paths, detected backend API, reachability and the backend\'s model list. '
@@ -87,12 +120,13 @@ const TOOLS = [
           description: `Keys to change. Valid keys: ${CONFIG_KEYS.join(', ')}.`,
         },
         scope: { type: 'string', enum: ['user', 'project'], description: 'Which file to write (default user).' },
+        compact: { type: 'boolean', description: 'Short report: models, endpoint health and resolved models only.' },
       },
     },
   },
 ];
 
-const HANDLERS = { offload, research, delegate, configure };
+const HANDLERS = { offload, research, delegate, review, models, status, configure };
 
 function projectDir() {
   return process.env.CLAUDE_PROJECT_DIR || process.cwd();

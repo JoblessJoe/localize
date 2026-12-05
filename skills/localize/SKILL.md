@@ -52,6 +52,30 @@ reachable and which models it serves.
 - `scope: "project"` writes `<git root>/.localize.json` instead of the user file.
   A `null` value removes a key. Changes apply on the next call; nothing restarts.
 
+## Choosing a model, reviewing, checking progress
+
+- `models` lists every model (base_url + `endpoints`) with context, loaded state and the user's
+  `model_notes`. Pick per task, pass the id as `model`: strongest for `review`, long-context for big
+  reads, small and fast for logs. Save notes with `configure {"set":{"model_notes":{"<id>":"when to use"}}}`.
+- `review` runs a fixed protocol (scope, checklist per hunk, evidence-backed findings, self-refutation).
+  Default input is your uncommitted diff; `base:"main"` for a branch. Treat findings as leads: confirm each
+  HIGH one in the code. Pass `effort` ("high"/"xhigh") on models that support it.
+- **Which `review` depth** (`depth`, default `auto`; the result prints what was chosen and why):
+
+  | depth | what runs | use when |
+  |---|---|---|
+  | `quick` | 1 call, default bug checklist | under ~40 changed lines, a sanity check |
+  | `standard` | planned checklist, 1 call | a normal change, under ~300 lines |
+  | `thorough` | 1 parallel call per checklist item + verifier + lookup tools | big or risky code, before merge: auth, security, concurrency, money, data, migrations |
+  | `exhaustive` | thorough + xhigh effort + 16 lookups + missed-issues sweep | only when the user asks, or a failure would be costly |
+
+  `auto` goes by changed lines and risky words (auth, crypto, sql, lock, ...) and never picks `exhaustive`
+  on its own unless the goal says so. Each level is several times slower. A bigger level beats a bigger
+  model for finding more; a bigger model beats a bigger level for judging better. Use `offload` only for
+  plain reading, not for audits.
+- `status` shows running calls: tokens streamed, tail of thinking/answer, and a "possibly stuck" flag
+  after 60 s of silence. Call it in parallel with a long call. Rising tokens = working.
+
 ## Delegate playbook
 
 0. **A bad spec is indistinguishable from a bad model.** The same model scored 0/6 and 5/5;

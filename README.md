@@ -189,6 +189,11 @@ A config file with invalid JSON is an error that names the file.
 | `offload_model` | `""` | Override for `offload` (e.g. long-context). |
 | `delegate_model` | `""` | Override for `delegate` (e.g. a coder). |
 | `research_model` | `""` | Override for `research` (e.g. long-context). |
+| `answer_tokens` | `8192` | Output cap for `offload`/`research` (thinking models spend it on reasoning first). |
+| `allow_dirs` | `[]` | Extra directories `offload`/`review` may read (never written). |
+| `review_model` | `""` | Override for `review` (e.g. your biggest model). |
+| `endpoints` | `[]` | Extra backend URLs. `models` lists them too, and a `model` is routed to the endpoint that serves it. |
+| `model_notes` | `{}` | `{"model-id": "when to use it"}`, shown by `models` so Claude can choose. |
 | `search_url` | `""` | SearXNG instance for `research` (JSON output enabled). |
 | `research_sources` | `3` | Pages `research` reads per search (max 10). |
 | `page_timeout_ms` | `30000` | Per page download and per search. |

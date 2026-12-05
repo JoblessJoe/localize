@@ -702,6 +702,7 @@ describe('MCP stdio', SUITE, () => {
     assert.equal(init.result.protocolVersion, '2024-11-05');
     assert.deepEqual(init.result.capabilities, { tools: {} });
     assert.equal(init.result.serverInfo.name, 'localize');
+    assert.match(init.result.instructions, /ONE localize call at a time/);
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
     const list = await rpc({ id: 2, method: 'tools/list' });
     assert.deepEqual(list.result.tools.map((t) => t.name).sort(), ['ask_repo', 'cancel', 'configure', 'delegate', 'models', 'offload', 'research', 'review', 'status']);

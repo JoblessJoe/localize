@@ -5,7 +5,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import dns from 'node:dns';
-import { existsSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
@@ -44,6 +44,8 @@ export const DEFAULTS = Object.freeze({
   max_attempts: 3,
   link_dirs: ['node_modules', '.venv', 'venv', 'vendor'],
   log_path: '~/.localize/runs.jsonl',
+  debug: false,
+  debug_log: '~/.localize/debug.jsonl',
   auto_use: ['offload', 'research'],
 });
 
@@ -76,6 +78,8 @@ const KEY_TYPES = {
   max_attempts: 'attempts',
   link_dirs: 'string[]',
   log_path: 'string',
+  debug: 'bool',
+  debug_log: 'string',
   auto_use: 'tools',
 };
 
@@ -269,6 +273,8 @@ export async function loadConfig(ctx = {}) {
   config.allow_dirs = config.allow_dirs.map((d) => expandHome(d, env));
   config.search_url = config.search_url.replace(/\/+$/, '');
   config.log_path = config.log_path ? expandHome(config.log_path, env) : '';
+  config.debug_log = config.debug_log ? expandHome(config.debug_log, env) : '';
+  dbg.on = config.debug === true; dbg.file = config.debug_log;
   return { config, sources, files, warnings, root };
 }
 
@@ -666,6 +672,7 @@ async function chatRaw({ config, api, model, messages, temperature, tool = 'chat
   const run = { id: ++runSeq, tool, model, base_url: config.base_url, started: Date.now(), job: job?.id, state: 'queued', limit: config.concurrency, lastTokenAt: 0, tokens: 0, thinking: '', answer: '' };
   activeRuns.set(run.id, run);
   job?.runs.add(run);
+  dlog('chat.start', { run: run.id, tool, model, url, msgs: messages.length, chars: messages.reduce((n, m) => n + (m.content?.length || 0), 0), tools: tools?.length || 0, effort, max_tokens: config.max_tokens });
   const finishRun = (state) => {
     run.state = state; run.ended = Date.now(); activeRuns.delete(run.id); job?.runs.delete(run);
     recentRuns.unshift(run); recentRuns.length = Math.min(recentRuns.length, 5);
@@ -718,10 +725,11 @@ async function chatRaw({ config, api, model, messages, temperature, tool = 'chat
       releaseSlot();
     }
   } catch (err) {
+    dlog('chat.error', { run: run.id, tool, model, url, state: run.state, ms: Date.now() - run.started, tokens: run.tokens, message: err.message, answer_tail: run.answer.slice(-200), thinking_tail: run.thinking.slice(-200) }, { force: !/Cancelled by/.test(err.message) });
     finishRun('failed');
     throw err;
   }
-  finishRun('done');
+  finishRun(data.tool_calls?.length ? `done (asked for ${data.tool_calls.map((c) => c.name).join(', ')}; the pass continues in a new call)` : 'done');
 
   const content = data.content;
   const inTok = data.inTok;
@@ -739,6 +747,7 @@ async function chatRaw({ config, api, model, messages, temperature, tool = 'chat
       + 'input was probably truncated. Raise num_ctx or send less material.');
   }
   const truncated = stop === 'length';
+  dlog('chat.end', { run: run.id, tool, ms: Date.now() - run.started, in_tok: inTok, out_tok: outTok, stop, truncated, tool_calls: data.tool_calls?.map((c) => c.name), answer_head: content.slice(0, 200), thinking_chars: data.thinking?.length || 0, warning: warnings.join(' | ') });
   if (truncated) {
     const key = config.capKey || 'max_tokens';
     warnings.push(`Warning: the model's output was cut off at ${key} (${config.max_tokens}). `
@@ -791,6 +800,31 @@ function fetchText(url, { method = 'GET', headers = {}, body, onChunk, onReq } =
 // ---------------------------------------------------------------------------
 // Stats
 // ---------------------------------------------------------------------------
+
+// Debug log (JSONL, one event per line). Errors are always written; everything else only when
+// config.debug is true. Read it with: tail -f ~/.localize/debug.jsonl | jq -c .
+const dbg = { on: false, file: '' };
+const recentErrors = [];
+const DEBUG_MAX_BYTES = 5 * 1024 * 1024;
+const clip = (v, n = 400) => {
+  if (typeof v === 'string') return v.length > n ? `${v.slice(0, n)}…(${v.length} chars)` : v;
+  if (Array.isArray(v)) return v.slice(0, 20).map((x) => clip(x, n));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, /key|token|secret|auth/i.test(k) && typeof x === 'string' ? '[redacted]' : clip(x, n)]));
+  return v;
+};
+
+export function dlog(ev, data = {}, { force = false } = {}) {
+  if (force) {
+    recentErrors.unshift({ ts: Date.now(), ev, ...data });
+    recentErrors.length = Math.min(recentErrors.length, 5);
+  }
+  if (!dbg.file || !(dbg.on || force)) return;
+  try {
+    mkdirSync(path.dirname(dbg.file), { recursive: true });
+    try { if (statSync(dbg.file).size > DEBUG_MAX_BYTES) renameSync(dbg.file, `${dbg.file}.1`); } catch { /* no file yet */ }
+    appendFileSync(dbg.file, `${JSON.stringify({ ts: new Date().toISOString(), pid: process.pid, job: jobStore.getStore()?.id, ev, ...clip(data) })}\n`);
+  } catch { /* logging must never break a call */ }
+}
 
 async function logRun(config, entry) {
   if (!config.log_path) return;
@@ -1864,6 +1898,7 @@ export async function status() {
   lines.push(...active.map(show));
   if (jobs.size) lines.push('', `Jobs (cancel with the cancel tool): ${[...jobs.values()].map((j) => `${j.id}=${j.tool} ${seconds(now - j.started)}s${j.note ? ` [${j.note}]` : ''}`).join(', ')}`);
   if (recentRuns.length) lines.push('', 'Recently finished:', ...recentRuns.map(show));
+  if (recentErrors.length) lines.push('', `Recent errors (details: ${dbg.file || 'debug log off'}):`, ...recentErrors.map((e) => `  ${new Date(e.ts).toISOString().slice(11, 19)} ${e.ev}${e.tool ? ` ${e.tool}` : ''}: ${String(e.message || '').slice(0, 200)}`));
   return lines.join('\n');
 }
 
@@ -2062,17 +2097,27 @@ async function runLookup(root, config, name, args = {}) {
 
 // chat with tool calling: runs lookups until the model answers (at most LOOKUP_STEPS rounds).
 // Without tools it is one plain chat call. Returns the final chat result with summed tokens.
+const UNPARSED_CALL = /<tool_call>|<function=|"name"\s*:\s*"(?:read_file|grep|list_files)"/;
+
 export async function agentChat(opts, lookup) {
   if (!lookup) return chat(opts);
   const messages = [...opts.messages];
   const total = { in_tok: 0, out_tok: 0 };
   const warnings = new Set();
+  let nudges = 0;
   for (let step = 0; ; step++) {
     const last = step >= (lookup.steps || 8);
     if (last) messages.push({ role: 'user', content: 'Lookup budget used up. Write the final answer now, in the required format.' });
     const res = await chat({ ...opts, messages, tools: last ? undefined : LOOKUP_TOOLS });
     total.in_tok += res.in_tok; total.out_tok += res.out_tok;
     if (res.warning) warnings.add(res.warning);
+    // Some servers fail to parse a model's tool call and hand it back as plain text: that is not an answer.
+    if (!res.tool_calls.length && !last && nudges < 2 && UNPARSED_CALL.test(res.content || '')) {
+      nudges++;
+      dlog('chat.unparsed_tool_call', { nudge: nudges, content_head: res.content.slice(0, 300) }, { force: true });
+      messages.push({ role: 'assistant', content: res.content }, { role: 'user', content: 'That tool call was not understood by the server. Call the tool again through the tool-calling interface (not as text), or, if you have what you need, write the final answer in the required format.' });
+      continue;
+    }
     if (!res.tool_calls.length || last) return { ...res, ...total, warning: [...warnings].join('\n') };
     const ollama = opts.api === 'ollama';
     messages.push({
@@ -2081,7 +2126,9 @@ export async function agentChat(opts, lookup) {
     });
     for (const c of res.tool_calls) {
       opts.onLookup?.(c);
-      messages.push({ role: 'tool', tool_call_id: c.id, name: c.name, content: await runLookup(lookup.root, lookup.config, c.name, c.args) });
+      const result = await runLookup(lookup.root, lookup.config, c.name, c.args);
+      dlog('lookup', { name: c.name, args: c.args, refused_or_error: /^Error:/.test(result), result_chars: result.length, result_head: result.slice(0, 200) }, { force: /^Error:/.test(result) });
+      messages.push({ role: 'tool', tool_call_id: c.id, name: c.name, content: result });
     }
   }
 }
@@ -2225,6 +2272,7 @@ export async function review(args = {}, ctx = {}) {
   }
   lenses ||= DEFAULT_LENSES;
   const system = reviewSystem(goal, lenses);
+  dlog('review.plan', { goal, depth: picked.name, why: picked.why, lenses: lenses.map((l) => l.name), planned, model, lines, extra_chars: extra.length });
   // Lookup tools (read_file, grep, list_files) default on for deep reviews.
   const lookup = (args.lookup ?? level.lookup) ? { root, config, steps: level.steps || 8 } : null;
 
@@ -2275,11 +2323,12 @@ export async function review(args = {}, ctx = {}) {
         const res = await ask(reviewSystem(goal, [l]), group, i);
         tally(res);
         jobNote(`part ${i + 1}/${groups.length}: ${++finished}/${lenses.length} lens passes done`);
+        dlog('review.pass', { lens: l.name, out_tok: res.out_tok, has_findings_section: /## Findings/i.test(res.content || ''), head: (res.content || '').slice(0, 200) });
         return { lens: l.name, text: res.content };
       }));
       // A pass that returned nothing did not run: say so instead of reading it as "no findings".
-      const empty = passes.filter((x) => !x.text?.trim()).map((x) => x.lens);
-      if (empty.length) warnings.add(`Warning: ${empty.length} of ${lenses.length} lens passes returned nothing and did NOT run (${empty.join(', ')}). Rerun those lenses with review lenses:[...], or raise answer_tokens/max_tokens if the model ran out while thinking.`);
+      const empty = passes.filter((x) => !/## Findings/i.test(x.text || '')).map((x) => x.lens);
+      if (empty.length) warnings.add(`Warning: ${empty.length} of ${lenses.length} lens passes returned no findings section (empty or cut off) and did NOT run (${empty.join(', ')}). Rerun those lenses with review lenses:[...], or raise answer_tokens/max_tokens if the model ran out while thinking.`);
       const candidates = passes.filter((x) => x.text && !/^\s*## Findings\s*None found\.?\s*$/i.test(x.text.split('## Not checked')[0]));
       if (!candidates.length) { parts.push(`${label}## Findings\nNone found. (${lenses.length} focused passes, no candidates.)`); continue; }
       ctx.progress?.(`${model} is verifying ${candidates.length} candidate reports`);
@@ -2325,6 +2374,7 @@ export async function review(args = {}, ctx = {}) {
       const f = filterFindings(parts[i], minConf);
       parts[i] = f.text;
       hidden.push(...f.hidden);
+      dlog('review.filter', { part: i, min: minConf, hidden: f.hidden });
     }
     // Proof: write and run a repro for the top findings.
     if (args.prove_command) {
@@ -2343,6 +2393,7 @@ export async function review(args = {}, ctx = {}) {
           if (!files.length) wtBase = await createWorktree(root, config.link_dirs, { clean: true, ref: args.base || 'HEAD' });
           const proofs = await Promise.all(chosen.map((t, n) => proveFinding({ config, api, model, root, block: t.b, command: args.prove_command, ext, n, wtNew, wtBase })
             .catch((err) => `- Proof: INCONCLUSIVE (${err.message.slice(0, 150)})`)));
+          dlog('review.prove', { findings: chosen.map((t, n) => ({ title: t.b.title, proof: proofs[n].split('\n')[0] })) });
           chosen.forEach((t, n) => { t.b.raw = `${t.b.raw.replace(/\s+$/, '')}\n${proofs[n]}\n`; });
           for (const pi of new Set(chosen.map((t) => t.pi))) parts[pi] = joinFindings(chosen.find((t) => t.pi === pi).f);
           proven = chosen.length;
@@ -2376,6 +2427,7 @@ export async function cancel(args = {}) {
   const targets = [...jobs.values()].filter((j) => j.id !== me && (args.id === undefined ? !QUICK_TOOLS.has(j.tool) : j.id === args.id));
   if (!targets.length) return args.id === undefined ? 'Nothing is running.' : `No running job ${args.id}. Call status for the job numbers.`;
   for (const j of targets) {
+    dlog('cancel', { target: j.id, tool: j.tool, runs: j.runs.size });
     j.cancelled = true;
     for (const r of j.runs) r.cancel?.();
   }

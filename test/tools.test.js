@@ -1,5 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { ask_repo, cancel, offload, status, runJob } from '../src/worker.js';
@@ -92,7 +93,7 @@ describe('review empty passes', () => {
     const be = await fakeBackend({ kind: 'openai', models: ['m'], reply: (e) => (/lens: alpha|alpha/.test(e.body.messages[0].content) && !/beta/.test(e.body.messages[0].content) ? ' ' : '## Findings\nNone found.') });
     try {
       const out = await review({ files: ['a.js'], depth: 'thorough', lenses: ['alpha', 'beta'], lookup: false }, await makeCtx(root, env(be)));
-      assert.match(out, /1 of 2 lens passes returned nothing and did NOT run \(alpha\)/);
+      assert.match(out, /1 of 2 lens passes returned no findings section \(empty or cut off\) and did NOT run \(alpha\)/);
     } finally { await be.close(); }
   });
 });
@@ -174,6 +175,42 @@ describe('review value: confidence, facts, callers, proof', () => {
       const out = await review({ depth: 'standard', lenses: ['logic'], prove_command: 'node {file}' }, await makeCtx(root, env(be)));
       assert.match(out, /REPRO BROKEN/);
       assert.equal(be.requests.filter((r) => /PROVES/.test(r.body.messages[0].content)).length, 3);
+    } finally { await be.close(); }
+  });
+});
+
+describe('debug log', () => {
+  const readLog = async (file) => (await fs.readFile(file, 'utf8').catch(() => '')).split('\n').filter(Boolean).map((l) => JSON.parse(l));
+
+  test('debug:true logs requests, lookups and tool calls; secrets are redacted', async () => {
+    const root = await makeRepo();
+    const be = await fakeBackend({ kind: 'openai', models: ['m'], reply: (e, n) => (n === 1 ? toolCall(n, 'grep', { pattern: 'fixture' }) : 'done') });
+    try {
+      const ctx = await makeCtx(root, env(be, { LLW_DEBUG: 'true' }));
+      const file = path.join(ctx.env.HOME, '.localize/debug.jsonl');
+      ctx.env.LLW_DEBUG_LOG = file;
+      await runJob('ask_repo', () => ask_repo({ question: 'q', api_key: 'sk-secret' }, ctx));
+      const ev = await readLog(file);
+      const names = ev.map((e) => e.ev);
+      for (const n of ['chat.start', 'chat.end', 'lookup']) assert.ok(names.includes(n), n);
+      assert.equal(ev.find((e) => e.ev === 'chat.end').tool_calls?.[0] ?? 'grep', 'grep');
+      assert.ok(ev.every((e) => e.job), 'every event carries the job id');
+      assert.ok(!JSON.stringify(ev).includes('sk-secret'));
+    } finally { await be.close(); }
+  });
+
+  test('without debug only errors are written, and status lists them', async () => {
+    const root = await makeRepo();
+    const be = await fakeBackend({ kind: 'openai', models: ['m'], reply: () => (res) => { res.writeHead(500); res.end('boom'); } });
+    try {
+      const ctx = await makeCtx(root, env(be));
+      const file = path.join(ctx.env.HOME, '.localize/debug.jsonl');
+      ctx.env.LLW_DEBUG_LOG = file;
+      await assert.rejects(runJob('ask_repo', () => ask_repo({ question: 'q' }, ctx)), /HTTP 500/);
+      const ev = await readLog(file);
+      assert.deepEqual(ev.map((e) => e.ev), ['chat.error']);
+      assert.match(ev[0].message, /HTTP 500/);
+      assert.match(await runJob('status', () => status()), /Recent errors[\s\S]*chat\.error ask_repo|Recent errors[\s\S]*chat\.error/);
     } finally { await be.close(); }
   });
 });

@@ -4,11 +4,22 @@
 
 import { readFileSync } from 'node:fs';
 import readline from 'node:readline';
-import { configure, offload, research, delegate, review, models, status, cancel, ask_repo, runJob, CONFIG_KEYS } from './worker.js';
+import { configure, offload, research, delegate, review, models, status, cancel, ask_repo, runJob, dlog, CONFIG_KEYS } from './worker.js';
 
 console.log = console.error;
 
 const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+
+// Shown to every MCP client on connect, so agents get the usage rules even without the plugin's skill or hooks.
+const INSTRUCTIONS = [
+  'localize runs a LOCAL model so big reading, reviews and lookups cost no cloud tokens.',
+  '- Slow calls (review, research, delegate, ask_repo, big offload) take minutes: run them in a background subagent and keep working.',
+  '- Run ONE localize call at a time: the local server has few slots, parallel calls only queue. Check `status`; stop with `cancel`.',
+  '- Call `models` first and pass the best id as "model" (strongest for review).',
+  '- review: pass checks:["<test cmd>","<lint cmd>"] so it starts from real failures; pass prove_command (e.g. "node --test {file}") to have findings reproduced by a test. Trust REPRODUCED first; findings are leads, confirm HIGH ones in the code.',
+  '- Something failed or looks odd: `status` shows recent errors; details are in ~/.localize/debug.jsonl (set debug:true with configure for every request and lookup).',
+  '- ask_repo answers code questions with file:line citations; open them before relying on the answer.',
+].join('\n');
 
 const TOOLS = [
   {
@@ -188,7 +199,18 @@ async function callTool(params) {
   }
   const progress = progressReporter(params._meta?.progressToken);
   try {
-    const text = await runJob(params.name, () => handler(params.arguments || {}, { cwd: projectDir(), progress: progress.report }));
+    const t0 = Date.now();
+    const text = await runJob(params.name, async () => {
+      dlog('tool.call', { tool: params.name, args: params.arguments });
+      try {
+        const out = await handler(params.arguments || {}, { cwd: projectDir(), progress: progress.report });
+        dlog('tool.done', { tool: params.name, ms: Date.now() - t0, chars: out.length });
+        return out;
+      } catch (err) {
+        dlog('tool.error', { tool: params.name, ms: Date.now() - t0, message: err.message, stack: String(err.stack).split('\n').slice(0, 6).join(' | '), args: params.arguments }, { force: !/Cancelled by/.test(err.message) });
+        throw err;
+      }
+    });
     return { content: [{ type: 'text', text }] };
   } catch (err) {
     return { content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true };
@@ -205,6 +227,7 @@ async function handle(msg) {
         protocolVersion: params?.protocolVersion || '2025-06-18',
         capabilities: { tools: {} },
         serverInfo: { name: 'localize', version: VERSION },
+        instructions: INSTRUCTIONS,
       };
     case 'ping':
       return {};

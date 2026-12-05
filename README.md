@@ -207,6 +207,8 @@ A config file with invalid JSON is an error that names the file.
 | `max_attempts` | `3` | Delegate rounds (cap 10). |
 | `link_dirs` | `node_modules, .venv, venv, vendor` | Symlinked into each worktree. |
 | `log_path` | `~/.localize/runs.jsonl` | Run log; `""` disables. |
+| `debug` | `false` | Write every event (each model request, lookup, review phase, tool call) to `debug_log`. Errors are always written. |
+| `debug_log` | `~/.localize/debug.jsonl` | JSONL debug and error log, rotated at 5 MB. Follow it with `tail -f ~/.localize/debug.jsonl \| jq -c .`; `""` disables. |
 | `auto_use` | `offload, research` | Tools Claude uses on its own, via a short session-start reminder. `delegate` is opt-in. Every tool still works when you ask for it; `[]` turns the reminder off. |
 
 ```jsonc

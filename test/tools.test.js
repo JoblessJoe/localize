@@ -62,3 +62,37 @@ describe('cancel', () => {
     await assert.rejects(runJob('cancel', () => cancel({ id: 'x' })), /job number/);
   });
 });
+
+describe('status progress and empty passes', () => {
+  test('queued runs show their place; jobNote shows in Jobs', async () => {
+    const { jobNote } = await import('../src/worker.js');
+    const root = await makeRepo();
+    const be = await fakeBackend({ kind: 'openai', models: ['m'], delay: 3000, reply: () => 'x' });
+    try {
+      const ctx = await makeCtx(root, env(be, { LLW_CONCURRENCY: '1' }));
+      const call = () => runJob('offload', async () => { jobNote('2/9 lens passes done'); return offload({ task: 'q', command: nodeCmd('console.log(1)') }, ctx); }).catch(() => {});
+      const a = call(); const b = call();
+      for (let i = 0; i < 100 && !be.requests.length; i++) await new Promise((r) => setTimeout(r, 50));
+      await new Promise((r) => setTimeout(r, 300));
+      const s = await runJob('status', () => status());
+      assert.match(s, /queued \(place 1, 1 slots\)/);
+      assert.match(s, /\[2\/9 lens passes done\]/);
+      await runJob('cancel', () => cancel({}));
+      await Promise.all([a, b]);
+    } finally { await be.close(); }
+  });
+});
+
+describe('review empty passes', () => {
+  test('a lens pass that returns nothing is reported as not run', async () => {
+    const { review } = await import('../src/worker.js');
+    const root = await makeRepo();
+    await write(path.join(root, 'a.js'), 'export const a = 1;\n');
+    await sh(root, 'git', 'add', '.');
+    const be = await fakeBackend({ kind: 'openai', models: ['m'], reply: (e) => (/lens: alpha|alpha/.test(e.body.messages[0].content) && !/beta/.test(e.body.messages[0].content) ? ' ' : '## Findings\nNone found.') });
+    try {
+      const out = await review({ files: ['a.js'], depth: 'thorough', lenses: ['alpha', 'beta'], lookup: false }, await makeCtx(root, env(be)));
+      assert.match(out, /1 of 2 lens passes returned nothing and did NOT run \(alpha\)/);
+    } finally { await be.close(); }
+  });
+});

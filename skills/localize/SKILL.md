@@ -76,6 +76,9 @@ reachable and which models it serves.
   plain reading, not for audits.
 - **Always run slow calls in the background.** `review` at `standard` or above, `research`, `delegate` and big
   `offload` take 30 s to minutes. A background subagent makes the call; you keep working. Never sit blocked on one.
+- **One localize call at a time.** The local server has few slots (Strata: 5) and a `thorough` review already
+  runs several requests in parallel. Two calls or two agents only queue behind each other and both finish later.
+  Wait until `status` shows nothing running (or `cancel`) before starting the next.
 - `status` shows running calls: tokens streamed, tail of thinking/answer, and seconds since the last token.
   Call it in parallel with a long call and judge for yourself whether it is working.
 - `cancel` stops a call you no longer need (`{id}` from `status`, or none for all) and frees the GPU.

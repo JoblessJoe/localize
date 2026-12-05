@@ -573,6 +573,9 @@ const jobStore = new AsyncLocalStorage();
 const jobs = new Map();
 let jobSeq = 0;
 
+// Progress text for the status tool, e.g. "3/9 lens passes done".
+export function jobNote(text) { const j = jobStore.getStore(); if (j) j.note = text; }
+
 export function runJob(tool, fn) {
   const job = { id: ++jobSeq, tool, started: Date.now(), cancelled: false, runs: new Set() };
   jobs.set(job.id, job);
@@ -660,7 +663,7 @@ async function chatRaw({ config, api, model, messages, temperature, tool = 'chat
   if (tools?.length) body.tools = tools;
   if (effort) { if (ollama) body.think = effort; else body.reasoning_effort = effort; }
 
-  const run = { id: ++runSeq, tool, model, base_url: config.base_url, started: Date.now(), job: job?.id, state: 'queued', lastTokenAt: 0, tokens: 0, thinking: '', answer: '' };
+  const run = { id: ++runSeq, tool, model, base_url: config.base_url, started: Date.now(), job: job?.id, state: 'queued', limit: config.concurrency, lastTokenAt: 0, tokens: 0, thinking: '', answer: '' };
   activeRuns.set(run.id, run);
   job?.runs.add(run);
   const finishRun = (state) => {
@@ -1845,10 +1848,11 @@ export async function models(args = {}, ctx = {}) {
 
 export async function status() {
   const now = Date.now();
+  const queued = [...activeRuns.values()].filter((r) => r.state === 'queued');
   const show = (r) => {
     const silent = r.state === 'done' || r.state === 'failed' ? '' : ` · last token ${r.lastTokenAt ? `${seconds(now - r.lastTokenAt)}s ago` : 'none yet'}`;
     return [
-      `#${r.id} ${r.tool}${r.job ? ` (job ${r.job})` : ''} · ${r.model} @ ${r.base_url} · ${r.state} · ${seconds((r.ended || now) - r.started)}s elapsed · ${r.tokens} tokens streamed${silent}`,
+      `#${r.id} ${r.tool}${r.job ? ` (job ${r.job})` : ''} · ${r.model} @ ${r.base_url} · ${r.state === 'queued' ? `queued (place ${queued.indexOf(r) + 1}, ${r.limit} slots)` : r.state} · ${seconds((r.ended || now) - r.started)}s elapsed · ${r.tokens} tokens streamed${silent}`,
       r.thinking ? `  thinking (tail): ${r.thinking.replace(/\s+/g, ' ').slice(-400)}` : '',
       r.answer ? `  answer (tail): ${r.answer.replace(/\s+/g, ' ').slice(-300)}` : '',
     ].filter(Boolean).join('\n');
@@ -1856,7 +1860,7 @@ export async function status() {
   const active = [...activeRuns.values()];
   const lines = [active.length ? `${active.length} running (${waiters.length} queued for a slot):` : 'Nothing running.'];
   lines.push(...active.map(show));
-  if (jobs.size) lines.push('', `Jobs (cancel with the cancel tool): ${[...jobs.values()].map((j) => `${j.id}=${j.tool} ${seconds(now - j.started)}s`).join(', ')}`);
+  if (jobs.size) lines.push('', `Jobs (cancel with the cancel tool): ${[...jobs.values()].map((j) => `${j.id}=${j.tool} ${seconds(now - j.started)}s${j.note ? ` [${j.note}]` : ''}`).join(', ')}`);
   if (recentRuns.length) lines.push('', 'Recently finished:', ...recentRuns.map(show));
   return lines.join('\n');
 }
@@ -2153,11 +2157,16 @@ export async function review(args = {}, ctx = {}) {
       }
       // Deep: one focused pass per lens, in parallel, then one verifier pass over all candidates.
       ctx.progress?.(`${model} is running ${lenses.length} focused passes in parallel (part ${i + 1}/${groups.length})`);
+      let finished = 0;
       const passes = await Promise.all(lenses.map(async (l) => {
         const res = await ask(reviewSystem(goal, [l]), group, i);
         tally(res);
+        jobNote(`part ${i + 1}/${groups.length}: ${++finished}/${lenses.length} lens passes done`);
         return { lens: l.name, text: res.content };
       }));
+      // A pass that returned nothing did not run: say so instead of reading it as "no findings".
+      const empty = passes.filter((x) => !x.text?.trim()).map((x) => x.lens);
+      if (empty.length) warnings.add(`Warning: ${empty.length} of ${lenses.length} lens passes returned nothing and did NOT run (${empty.join(', ')}). Rerun those lenses with review lenses:[...], or raise answer_tokens/max_tokens if the model ran out while thinking.`);
       const candidates = passes.filter((x) => x.text && !/^\s*## Findings\s*None found\.?\s*$/i.test(x.text.split('## Not checked')[0]));
       if (!candidates.length) { parts.push(`${label}## Findings\nNone found. (${lenses.length} focused passes, no candidates.)`); continue; }
       ctx.progress?.(`${model} is verifying ${candidates.length} candidate reports`);

@@ -15,7 +15,7 @@ export function reminder(autoUse) {
   const lines = autoUse.filter((t) => HINTS[t]).map((t) => HINTS[t]);
   if (!lines.length) return '';
   return ['localize: a local LLM does bulk work off your context (ToolSearch "localize" if deferred).', ...lines,
-    'Slow calls (review, research, delegate, big offload) run in the BACKGROUND: hand them to a background subagent (Agent, run_in_background) and keep working; `status` shows progress.'].join('\n');
+    'Slow calls (review, research, delegate, big offload) run in the BACKGROUND: hand them to a background subagent (Agent, run_in_background) and keep working; `status` shows progress. Run ONE localize call at a time: the local GPU has few slots, parallel calls only queue.'].join('\n');
 }
 
 let autoUse = DEFAULTS.auto_use;

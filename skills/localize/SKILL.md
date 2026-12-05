@@ -78,6 +78,9 @@ reachable and which models it serves.
   `offload` take 30 s to minutes. A background subagent makes the call; you keep working. Never sit blocked on one.
 - `status` shows running calls: tokens streamed, tail of thinking/answer, and seconds since the last token.
   Call it in parallel with a long call and judge for yourself whether it is working.
+- `cancel` stops a call you no longer need (`{id}` from `status`, or none for all) and frees the GPU.
+- `ask_repo`: a question about the code, answered locally with file:line citations (read-only). Treat the
+  answer as a lead and open the cited lines.
 
 ## Delegate playbook
 

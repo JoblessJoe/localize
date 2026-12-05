@@ -704,7 +704,7 @@ describe('MCP stdio', SUITE, () => {
     assert.equal(init.result.serverInfo.name, 'localize');
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
     const list = await rpc({ id: 2, method: 'tools/list' });
-    assert.deepEqual(list.result.tools.map((t) => t.name).sort(), ['configure', 'delegate', 'models', 'offload', 'research', 'review', 'status']);
+    assert.deepEqual(list.result.tools.map((t) => t.name).sort(), ['ask_repo', 'cancel', 'configure', 'delegate', 'models', 'offload', 'research', 'review', 'status']);
     assert.deepEqual((await rpc({ id: 3, method: 'ping' })).result, {});
     assert.equal((await rpc({ id: 4, method: 'nope' })).error.code, -32601);
     const bad = await rpc({ id: 5, method: 'tools/call', params: { name: 'offload', arguments: {} } });

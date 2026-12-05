@@ -1,6 +1,7 @@
 // Config, backend client, offload, research, delegate and the failure extractor.
 // Node >= 18 standard library only.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import dns from 'node:dns';
@@ -567,6 +568,22 @@ export function chat(opts) {
   return redacting(opts.config, () => chatRaw(opts));
 }
 
+// A job is one tool call. Its model requests register in job.runs, so cancel can stop them.
+const jobStore = new AsyncLocalStorage();
+const jobs = new Map();
+let jobSeq = 0;
+
+export function runJob(tool, fn) {
+  const job = { id: ++jobSeq, tool, started: Date.now(), cancelled: false, runs: new Set() };
+  jobs.set(job.id, job);
+  return jobStore.run(job, async () => {
+    try { return await fn(job); } finally { jobs.delete(job.id); }
+  });
+}
+
+const CANCELLED = 'Cancelled by the cancel tool';
+const checkCancel = () => { if (jobStore.getStore()?.cancelled) throw new Error(CANCELLED); };
+
 // Live registry of model requests, read by the status tool.
 const activeRuns = new Map();
 const recentRuns = [];
@@ -630,6 +647,8 @@ function assemble(body, ollama) {
 }
 
 async function chatRaw({ config, api, model, messages, temperature, tool = 'chat', effort, tools }) {
+  checkCancel();
+  const job = jobStore.getStore();
   const ollama = api === 'ollama';
   const url = ollama ? `${config.base_url}/api/chat` : `${config.base_url}/v1/chat/completions`;
   // Streamed, so the status tool can show progress. An explicit output limit on both APIs:
@@ -641,10 +660,11 @@ async function chatRaw({ config, api, model, messages, temperature, tool = 'chat
   if (tools?.length) body.tools = tools;
   if (effort) { if (ollama) body.think = effort; else body.reasoning_effort = effort; }
 
-  const run = { id: ++runSeq, tool, model, base_url: config.base_url, started: Date.now(), state: 'queued', lastTokenAt: 0, tokens: 0, thinking: '', answer: '' };
+  const run = { id: ++runSeq, tool, model, base_url: config.base_url, started: Date.now(), job: job?.id, state: 'queued', lastTokenAt: 0, tokens: 0, thinking: '', answer: '' };
   activeRuns.set(run.id, run);
+  job?.runs.add(run);
   const finishRun = (state) => {
-    run.state = state; run.ended = Date.now(); activeRuns.delete(run.id);
+    run.state = state; run.ended = Date.now(); activeRuns.delete(run.id); job?.runs.delete(run);
     recentRuns.unshift(run); recentRuns.length = Math.min(recentRuns.length, 5);
   };
 
@@ -670,11 +690,13 @@ async function chatRaw({ config, api, model, messages, temperature, tool = 'chat
     await acquireSlot(config.concurrency);
     run.state = 'waiting for first token';
     try {
+      checkCancel();
       let text;
       try {
         // Timer starts only now, after a slot was acquired. It covers the body too.
-        text = await fetchText(url, { method: 'POST', headers: authHeaders(config), body: JSON.stringify(body), onChunk }, config.timeout_ms);
+        text = await fetchText(url, { method: 'POST', headers: authHeaders(config), body: JSON.stringify(body), onChunk, onReq: (req) => { run.cancel = () => req.destroy(new Error('cancelled')); } }, config.timeout_ms);
       } catch (err) {
+        if (job?.cancelled) throw new Error(CANCELLED);
         throw new Error(`Backend request failed: POST ${url} (model "${model}"): ${err.message}`);
       }
       if (!text.ok) {
@@ -727,7 +749,7 @@ async function chatRaw({ config, api, model, messages, temperature, tool = 'chat
 // non-streamed answer from a slow, thinking or queued model sends its headers
 // only when it is done. Here only our own timeout applies. A reset mid-body is
 // a request failure. Returns {ok, status, body}.
-function fetchText(url, { method = 'GET', headers = {}, body, onChunk } = {}, ms) {
+function fetchText(url, { method = 'GET', headers = {}, body, onChunk, onReq } = {}, ms) {
   return new Promise((resolve, reject) => {
     let u;
     try { u = new URL(url); } catch { return reject(new Error(`invalid URL ${url}`)); }
@@ -738,6 +760,7 @@ function fetchText(url, { method = 'GET', headers = {}, body, onChunk } = {}, ms
       method,
       headers: payload ? { ...headers, 'content-length': payload.length } : headers,
     });
+    onReq?.(req);
     let done = false;
     const finish = (fn, arg) => { if (!done) { done = true; clearTimeout(timer); fn(arg); } };
     const timer = setTimeout(() => {
@@ -1825,7 +1848,7 @@ export async function status() {
   const show = (r) => {
     const silent = r.state === 'done' || r.state === 'failed' ? '' : ` · last token ${r.lastTokenAt ? `${seconds(now - r.lastTokenAt)}s ago` : 'none yet'}`;
     return [
-      `#${r.id} ${r.tool} · ${r.model} @ ${r.base_url} · ${r.state} · ${seconds((r.ended || now) - r.started)}s elapsed · ${r.tokens} tokens streamed${silent}`,
+      `#${r.id} ${r.tool}${r.job ? ` (job ${r.job})` : ''} · ${r.model} @ ${r.base_url} · ${r.state} · ${seconds((r.ended || now) - r.started)}s elapsed · ${r.tokens} tokens streamed${silent}`,
       r.thinking ? `  thinking (tail): ${r.thinking.replace(/\s+/g, ' ').slice(-400)}` : '',
       r.answer ? `  answer (tail): ${r.answer.replace(/\s+/g, ' ').slice(-300)}` : '',
     ].filter(Boolean).join('\n');
@@ -1833,6 +1856,7 @@ export async function status() {
   const active = [...activeRuns.values()];
   const lines = [active.length ? `${active.length} running (${waiters.length} queued for a slot):` : 'Nothing running.'];
   lines.push(...active.map(show));
+  if (jobs.size) lines.push('', `Jobs (cancel with the cancel tool): ${[...jobs.values()].map((j) => `${j.id}=${j.tool} ${seconds(now - j.started)}s`).join(', ')}`);
   if (recentRuns.length) lines.push('', 'Recently finished:', ...recentRuns.map(show));
   return lines.join('\n');
 }
@@ -2182,4 +2206,68 @@ export async function review(args = {}, ctx = {}) {
     `Goal: ${goal}\nLenses (${planned}): ${lenses.map((l) => l.name).join(', ')}\nDepth: ${picked.name} (${picked.why})${lookup ? ' · lookup tools on' : ''}`,
     `— ${model} · ${seconds(Date.now() - started)}s · ${groups.length} part${groups.length === 1 ? '' : 's'} · ${inTok} input tokens read locally. `
     + 'Local-model findings are leads: confirm each HIGH finding in the code; for speed claims, measure before and after.'].join('\n\n');
+}
+
+// ---------------------------------------------------------------------------
+// Tool: cancel
+// ---------------------------------------------------------------------------
+
+const QUICK_TOOLS = new Set(['status', 'models', 'configure', 'cancel']);
+
+// Stops running tool calls: aborts their model requests and makes loops stop at the next step.
+// A test command already running in delegate finishes (it is bounded by test_timeout_ms).
+export async function cancel(args = {}) {
+  if (args.id !== undefined && !Number.isInteger(args.id)) throw new Error('"id" must be a job number from the status tool');
+  const me = jobStore.getStore()?.id;
+  const targets = [...jobs.values()].filter((j) => j.id !== me && (args.id === undefined ? !QUICK_TOOLS.has(j.tool) : j.id === args.id));
+  if (!targets.length) return args.id === undefined ? 'Nothing is running.' : `No running job ${args.id}. Call status for the job numbers.`;
+  for (const j of targets) {
+    j.cancelled = true;
+    for (const r of j.runs) r.cancel?.();
+  }
+  return `Cancelled ${targets.length === 1 ? 'job' : 'jobs'}: ${targets.map((j) => `${j.id} (${j.tool}, ${seconds(Date.now() - j.started)}s)`).join(', ')}. `
+    + 'Their model requests are aborted; each call returns an error "Cancelled by the cancel tool".';
+}
+
+// ---------------------------------------------------------------------------
+// Tool: ask_repo
+// ---------------------------------------------------------------------------
+
+const ASK_REPO_SYSTEM = `You answer a question about a code repository. You have read-only tools: list_files, grep, read_file. Follow this protocol exactly.
+1. Restate the question in one line and name what you must find (functions, files, config, flows).
+2. Search: grep for the key names, then list_files where the layout is unclear. Several searches with different words beat one.
+3. Read: read_file the relevant code. Read the real lines, never answer from a grep line alone when the logic matters.
+4. Follow the trail: callers, callees, config, where a value is set. Stop when the question is answered.
+5. Answer: lead with the direct answer, then the evidence. EVERY claim cites file:line (e.g. src/a.js:42). Quote short code only when it carries the point.
+6. Say plainly what you could not find or did not verify. Never fill a gap from general knowledge or guesses: "not found in the repo" is a valid answer.`;
+
+export async function ask_repo(args = {}, ctx = {}) {
+  const started = Date.now();
+  if (typeof args.question !== 'string' || !args.question.trim()) throw new Error('"question" is required');
+  if (args.steps !== undefined && !(Number.isInteger(args.steps) && args.steps >= 1 && args.steps <= 40)) throw new Error('"steps" must be an integer 1-40');
+  const loaded = await loadConfig(ctx);
+  const config = answerConfig(loaded.config);
+  const root = loaded.root;
+  const steps = args.steps || 16;
+  const { api, model } = await pickBackend(config, 'review', args.model);
+  let tally = null;
+  let calls = 0;
+  let ok = false;
+  try {
+    ctx.progress?.(`${model} is searching the repo`);
+    const res = await agentChat({
+      config, api, model, tool: 'ask_repo', temperature: 0.1, effort: args.effort,
+      messages: [
+        { role: 'system', content: ASK_REPO_SYSTEM + lookupNote(steps, root, config.allow_dirs) },
+        { role: 'user', content: `# Question\n${args.question}\n\nRun the protocol. Cite file:line for every claim.` },
+      ],
+      onLookup: (c) => { calls++; ctx.progress?.(`${model}: ${c.name} ${JSON.stringify(c.args).slice(0, 80)}`); },
+    }, { root, config, steps });
+    tally = res;
+    ok = true;
+    return [res.content || '(empty answer)', res.warning,
+      `— ${model} · ${seconds(Date.now() - started)}s · ${calls} lookups · ${res.in_tok} input tokens read locally. Citations are leads: open the cited lines before relying on them.`].filter(Boolean).join('\n\n');
+  } finally {
+    await logRun(config, { tool: 'ask_repo', model, api, ok, attempts: 1, in_tok: tally?.in_tok || 0, out_tok: tally?.out_tok || 0, ms: Date.now() - started });
+  }
 }

@@ -285,6 +285,27 @@ nav, footer and scripts dropped, then the pages share the `num_ctx` budget. Sear
 </details>
 
 <details>
+<summary><code>ask_repo</code>: ask a question about the code, answered with file:line citations</summary>
+
+| Arg | |
+|---|---|
+| `question` | **required.** The question, with the names you know. |
+| `steps` | Max lookup rounds (1–40, default 16). |
+| `model`, `effort` | Overrides. |
+
+The local model searches and reads files itself (`grep`, `read_file`, `list_files`: read-only, inside the
+project and `allow_dirs`). The files never enter the caller's context. Open the cited lines before relying on them.
+</details>
+
+<details>
+<summary><code>cancel</code>: stop running calls</summary>
+
+`{}` aborts every running call (not `status`, `models`, `configure`); `{ "id": 3 }` aborts the job shown by
+`status`. The model request is closed, so the GPU is free again, and the call returns "Cancelled by the
+cancel tool". A test command already running in `delegate` finishes first.
+</details>
+
+<details>
 <summary><code>configure</code>: inspect and change settings</summary>
 
 No args returns the report. `{ "set": {...}, "scope": "user" | "project" }` validates and writes.

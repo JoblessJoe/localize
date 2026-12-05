@@ -4,7 +4,7 @@
 
 import { readFileSync } from 'node:fs';
 import readline from 'node:readline';
-import { configure, offload, research, delegate, review, models, status, CONFIG_KEYS } from './worker.js';
+import { configure, offload, research, delegate, review, models, status, cancel, ask_repo, runJob, CONFIG_KEYS } from './worker.js';
 
 console.log = console.error;
 
@@ -107,6 +107,27 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {} },
   },
   {
+    name: 'ask_repo',
+    description: 'Ask a question about the codebase and let the LOCAL model find the answer: it searches and reads files itself (grep, read_file, list_files, read-only) and answers with file:line citations, '
+      + 'so the files never enter your context. Good for "where is X handled", "how does Y flow", "what calls Z". Slow-ish: run it in the background. Open the cited lines before relying on them.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        question: { type: 'string', description: 'The question about the code, in full, with the names you know.' },
+        steps: { type: 'integer', minimum: 1, maximum: 40, description: 'Max lookup rounds (default 16).' },
+        model: { type: 'string', description: 'Model id from the models tool (default: review model).' },
+        effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh'], description: 'Reasoning effort, if the model supports it.' },
+      },
+      required: ['question'],
+    },
+  },
+  {
+    name: 'cancel',
+    description: 'Stop running local-model calls: aborts their requests so the GPU is free again. No arguments: all running calls (except status/models/configure). '
+      + '"id" (the job number shown by status): just that one. Use it when status shows a call is wrong, stuck or no longer needed.',
+    inputSchema: { type: 'object', properties: { id: { type: 'integer', description: 'Job number from status.' } } },
+  },
+  {
     name: 'configure',
     description: 'Set up or change localize (backend URL, models, search, which tools to use automatically via auto_use). No arguments: effective config, where each value comes from, '
       + 'config file paths, detected backend API, reachability and the backend\'s model list. '
@@ -126,7 +147,7 @@ const TOOLS = [
   },
 ];
 
-const HANDLERS = { offload, research, delegate, review, models, status, configure };
+const HANDLERS = { offload, research, delegate, review, models, status, configure, cancel, ask_repo };
 
 function projectDir() {
   return process.env.CLAUDE_PROJECT_DIR || process.cwd();
@@ -163,7 +184,7 @@ async function callTool(params) {
   }
   const progress = progressReporter(params._meta?.progressToken);
   try {
-    const text = await handler(params.arguments || {}, { cwd: projectDir(), progress: progress.report });
+    const text = await runJob(params.name, () => handler(params.arguments || {}, { cwd: projectDir(), progress: progress.report }));
     return { content: [{ type: 'text', text }] };
   } catch (err) {
     return { content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true };

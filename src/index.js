@@ -78,7 +78,7 @@ const TOOLS = [
     description: 'Thorough code review by the LOCAL model, using a fixed step-by-step protocol (scope, checklist inspection, evidence-backed findings, self-refutation). '
       + 'Give a free-text goal (bugs, speed, security, readability...): the checklist is planned for it and the code, and findings need evidence. '
       + 'Reviews your uncommitted changes (git diff vs HEAD), a branch (base:"main"), or whole files. Big diffs are split to fit the model. '
-      + 'Use the strongest model for this (call models first). Findings are leads: confirm HIGH ones in the code.',
+      + 'Use the strongest model for this (call models first). Findings are leads: confirm HIGH ones in the code. Slow: run it in a background subagent, not inline.',
     inputSchema: {
       type: 'object',
       properties: {

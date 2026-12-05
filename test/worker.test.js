@@ -736,7 +736,8 @@ describe('SessionStart hook', () => {
     assert.match(ctx.additionalContext, /- offload:/);
     assert.match(ctx.additionalContext, /- research:/);
     assert.doesNotMatch(ctx.additionalContext, /- delegate:/);
-    assert.ok(ctx.additionalContext.length < 600, 'it costs every session');
+    assert.match(ctx.additionalContext, /BACKGROUND/);
+    assert.ok(ctx.additionalContext.length < 800, 'it costs every session');
   });
 
   test('follows auto_use, and prints nothing when it is empty', async () => {

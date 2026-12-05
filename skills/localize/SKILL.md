@@ -47,6 +47,7 @@ reachable and which models it serves.
   ## Local LLM (localize)
   - Run test suites, builds and other noisy commands through `offload` (`command`), and read logs or files over ~300 lines through it, instead of reading the output yourself.
   - Use `research` for web lookups instead of WebSearch/WebFetch.
+  - Run slow localize calls (`review`, `research`, `delegate`, big `offload`) in the background: give them to a background subagent (Agent with `run_in_background`) and keep working. Check progress with `status`; you are notified when the subagent finishes.
   - For new functions or files bigger than their tests: write the tests first, then `delegate` the implementation. Run independent delegates in parallel.
   ```
 - `scope: "project"` writes `<git root>/.localize.json` instead of the user file.
@@ -73,6 +74,8 @@ reachable and which models it serves.
   on its own unless the goal says so. Each level is several times slower. A bigger level beats a bigger
   model for finding more; a bigger model beats a bigger level for judging better. Use `offload` only for
   plain reading, not for audits.
+- **Always run slow calls in the background.** `review` at `standard` or above, `research`, `delegate` and big
+  `offload` take 30 s to minutes. A background subagent makes the call; you keep working. Never sit blocked on one.
 - `status` shows running calls: tokens streamed, tail of thinking/answer, and a "possibly stuck" flag
   after 60 s of silence. Call it in parallel with a long call. Rising tokens = working.
 

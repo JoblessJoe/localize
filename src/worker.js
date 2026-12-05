@@ -802,7 +802,8 @@ async function resolveReadable(root, rel, config) {
       const base = await realpathOr(dir);
       if (real && (real === base || real.startsWith(base + path.sep))) return real;
     }
-    throw err;
+    const dirs = config.allow_dirs?.length ? ` or absolute inside: ${config.allow_dirs.join(', ')}` : '';
+    throw new Error(`${err.message}. Readable: paths under ${root}${dirs}. Use an absolute path for allowed directories; add more with configure allow_dirs.`);
   }
 }
 
@@ -1937,7 +1938,7 @@ const LOOKUP_TOOLS = [
     parameters: { type: 'object', properties: { path: { type: 'string', description: 'directory (default: project root)' } } } } },
 ];
 
-const lookupNote = (steps) => `\n\nLOOKUP TOOLS: you may call read_file, grep and list_files (read-only) before you report. Use them to check callers, definitions and whether a problem is already handled elsewhere. At most ${steps} calls. Do not report something a lookup would settle without looking.`;
+const lookupNote = (steps, root, dirs = []) => `\n\nLOOKUP TOOLS: paths are relative to the project root ${root}${dirs.length ? `, or absolute inside: ${dirs.join(', ')}` : ''}; anything else is refused. You may call read_file, grep and list_files (read-only) before you report. Use them to check callers, definitions and whether a problem is already handled elsewhere. At most ${steps} calls. Do not report something a lookup would settle without looking.`;
 
 async function runLookup(root, config, name, args = {}) {
   try {
@@ -2107,7 +2108,7 @@ export async function review(args = {}, ctx = {}) {
   const warnings = new Set();
   let ok = false;
   try {
-    const note = lookup ? lookupNote(lookup.steps) : '';
+    const note = lookup ? lookupNote(lookup.steps, root, config.allow_dirs) : '';
     const ask = (sys, group, i) => agentChat({
       config, api, model, tool: 'review', temperature: 0.1, effort,
       messages: [

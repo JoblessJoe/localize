@@ -902,3 +902,41 @@ describe('review depth levels', () => {
     }
   });
 });
+
+describe('lookup tools and allow_dirs', () => {
+  test('read_file/grep reach allow_dirs by absolute path; refusals name the readable roots', async () => {
+    const { agentChat } = await import('../src/worker.js');
+    const outside = await tmpdir('llw-out-');
+    await write(path.join(outside, 'infra.txt'), 'secret-ish line\n');
+    const root = await makeRepo();
+    const seen = [];
+    const calls = [
+      { name: 'read_file', args: { path: path.join(outside, 'infra.txt') } },
+      { name: 'grep', args: { pattern: 'secret', path: outside } },
+      { name: 'read_file', args: { path: '../infra/x' } },
+    ];
+    const be = await fakeBackend({
+      kind: 'openai', models: ['m'],
+      reply: (e, n) => {
+        if (n <= calls.length) {
+          const c = calls[n - 1];
+          return (res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: `c${n}`, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.args) } }] }, finish_reason: 'tool_calls' }] })); };
+        }
+        seen.push(e.body.messages.filter((m) => m.role === 'tool').map((m) => m.content));
+        return 'done';
+      },
+    });
+    try {
+      const ctx = await makeCtx(root, { LLW_BASE_URL: be.url, LLW_API: 'openai', LLW_MODEL: 'm', LLW_ALLOW_DIRS: outside });
+      const { loadConfig } = await import('../src/worker.js');
+      const { config } = await loadConfig(ctx);
+      await agentChat({ config, api: 'openai', model: 'm', messages: [{ role: 'user', content: 'x' }] }, { root, config, steps: 8 });
+      const [t1, t2, t3] = seen[0];
+      assert.match(t1, /1: secret-ish line/);
+      assert.match(t2, /infra.txt:1:secret-ish line/);
+      assert.match(t3, /Readable: paths under .* or absolute inside:/);
+    } finally {
+      await be.close();
+    }
+  });
+});

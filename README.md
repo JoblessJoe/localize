@@ -31,6 +31,15 @@ that bulk work onto the GPU (or CPU) you already own:
 - **`delegate`** *(opt-in)*: your local model writes one file in an isolated git worktree
   and retries until **a test Claude wrote first** passes. Claude gets a one-line verdict, not
   the code.
+- **`review`**: a protocol-driven code review by your local model: a checklist planned for your
+  goal, one parallel pass per item, a verifier, lookup tools (`read_file`, `grep`, `list_files`)
+  to follow callers, and a confidence filter. It can start from your real test and lint output
+  (`checks`) and prove findings with a generated repro test (`prove_command`), marking each
+  REPRODUCED, PRE-EXISTING or NOT REPRODUCED. Depth is chosen from size and risk, or set by hand.
+- **`ask_repo`**: ask a question about the codebase; the local model searches and reads the
+  files itself and answers with `file:line` citations.
+- **`models`, `status`, `cancel`**: see every model on your backends with your notes on them,
+  watch running calls (tokens, queue place, review progress, recent errors), and stop one.
 
 ```text
 > offload  npm test 2>&1   "Which test fails, and why?"
@@ -47,6 +56,8 @@ value:10}) returns -5, expected 0.
 | Answer from three docs pages | the pages, or a summary of them | a cited paragraph + source list, from the full pages |
 | Write a helper that tests can pin down | output tokens for the code, then re-reading it | writes the test, reads `PASS` |
 | Several independent helpers | sequential edits | parallel delegates, each in its own worktree |
+| Review a 600-line diff | the diff plus every caller, read by Claude | a ranked, evidence-backed list; HIGH findings come with a failing test |
+| "Where is X handled?" | many greps and file reads | one cited answer |
 
 - **Any model, any hardware.** No hardcoded models, no GPU assumptions. CPU-only works, just
   slower.

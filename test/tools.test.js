@@ -48,6 +48,7 @@ describe('cancel', () => {
       for (let i = 0; i < 100 && !be.requests.length; i++) await new Promise((r) => setTimeout(r, 50));
       assert.ok(be.requests.length, 'request reached the backend');
       assert.match(await runJob('status', () => status()), /\(job \d+\)/);
+      assert.match(await runJob('status', () => status()), /prefill \(server reading ~[\d.]+k prompt tokens for [\d.]+s/);
       assert.match(await runJob('status', () => status()), /Jobs \(cancel with the cancel tool\): \d+=offload/);
       const res = await runJob('cancel', () => cancel({}));
       assert.match(res, /Cancelled job: \d+ \(offload/);

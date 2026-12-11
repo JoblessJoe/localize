@@ -700,7 +700,9 @@ async function chatRaw({ config, api, model, messages, temperature, tool = 'chat
   let data;
   try {
     await acquireSlot(config.concurrency);
-    run.state = 'waiting for first token';
+    run.state = 'prefill';
+    run.promptTok = messages.reduce((n, m) => n + estimateTokens(m.content || ''), 0);
+    run.sent = Date.now();
     try {
       checkCancel();
       let text;
@@ -1895,7 +1897,7 @@ export async function status() {
   const show = (r) => {
     const silent = r.state === 'done' || r.state === 'failed' ? '' : ` · last token ${r.lastTokenAt ? `${seconds(now - r.lastTokenAt)}s ago` : 'none yet'}`;
     return [
-      `#${r.id} ${r.tool}${r.job ? ` (job ${r.job})` : ''} · ${r.model} @ ${r.base_url} · ${r.state === 'queued' ? `queued (place ${queued.indexOf(r) + 1}, ${r.limit} slots)` : r.state} · ${seconds((r.ended || now) - r.started)}s elapsed · ${r.tokens} tokens streamed${silent}`,
+      `#${r.id} ${r.tool}${r.job ? ` (job ${r.job})` : ''} · ${r.model} @ ${r.base_url} · ${r.state === 'queued' ? `queued (place ${queued.indexOf(r) + 1}, ${r.limit} slots)` : r.state === 'prefill' ? `prefill (server reading ~${Math.round(r.promptTok / 100) / 10}k prompt tokens for ${seconds(now - r.sent)}s, no token yet: normal on a big prompt)` : r.state} · ${seconds((r.ended || now) - r.started)}s elapsed · ${r.tokens} tokens streamed${silent}`,
       r.thinking ? `  thinking (tail): ${r.thinking.replace(/\s+/g, ' ').slice(-400)}` : '',
       r.answer ? `  answer (tail): ${r.answer.replace(/\s+/g, ' ').slice(-300)}` : '',
     ].filter(Boolean).join('\n');

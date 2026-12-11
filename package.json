@@ -1,6 +1,6 @@
 {
   "name": "localize-mcp",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Local LLM does Claude's bulk work: reads logs and files, researches the web, reviews code with proof, writes test-gated code.",
   "type": "module",
   "main": "src/worker.js",

@@ -68,7 +68,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         spec: { type: 'string', description: 'What the file must do. Resolve every ambiguity here.' },
-        target_file: { type: 'string', description: 'File to create or modify, relative to the git root.' },
+        target_file: { type: 'string', description: 'File to create or modify: relative to the session dir, or absolute (its git repo is then used).' },
         test_command: { type: 'string', description: 'Shell command run in the worktree; exit 0 = pass.' },
         properties: {
           anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],

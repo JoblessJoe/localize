@@ -1695,9 +1695,14 @@ export async function delegate(args = {}, ctx = {}) {
   const testFiles = args.test_files ?? [];
   if (!Array.isArray(testFiles)) throw new Error('"test_files" must be an array of paths');
 
-  const cwd = ctx.cwd || process.cwd();
+  // An absolute target_file names its own repo: the session dir can be stale or not a repo.
+  let cwd = ctx.cwd || process.cwd();
+  if (path.isAbsolute(args.target_file)) {
+    cwd = path.dirname(args.target_file);
+    while (!(await fs.stat(cwd).catch(() => null)) && path.dirname(cwd) !== cwd) cwd = path.dirname(cwd);
+  }
   const root = await gitRoot(cwd);
-  if (!root) throw new Error(`delegate needs a git repository; ${cwd} is not inside one`);
+  if (!root) throw new Error(`delegate needs a git repository; ${cwd} is not inside one (pass target_file as an absolute path inside the repo, or start the session in it)`);
   if ((await run('git', ['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd: root })).code !== 0) {
     throw new Error(`The repository at ${root} has no commits yet; commit once so a worktree can be created`);
   }

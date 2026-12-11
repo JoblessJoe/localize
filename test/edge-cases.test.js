@@ -37,6 +37,14 @@ describe('delegate edge cases', SUITE, () => {
     assert.equal(await fs.readFile(path.join(root, 'a/b/c/new.js'), 'utf8'), 'export const x = 1;\n');
   }));
 
+  test('absolute target_file finds its repo when the session dir is not one', () => withBackend({ reply: () => 'export const x = 1;' }, async (be) => {
+    const root = await makeRepo();
+    const stale = await tmpdir();
+    const ctx = await makeCtx(stale, { LLW_BASE_URL: be.url, LLW_MODEL: 'm' });
+    const out = await delegate({ spec: 'x', target_file: path.join(root, 'a/new.js'), test_command: PASS_CMD }, ctx);
+    assert.match(out, /^PASS .* a\/new\.js .* applied: yes/, out);
+  }));
+
   test('target path with spaces and unicode', () => withBackend({ reply: () => 'export const x = 1;' }, async (be) => {
     const root = await makeRepo();
     const ctx = await makeCtx(root, { LLW_BASE_URL: be.url, LLW_MODEL: 'm' });
